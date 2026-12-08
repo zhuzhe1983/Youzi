@@ -32,6 +32,12 @@ project (https://github.com/vllm-project/vllm).
 Vendored third-party source
 ===========================
 
+The public Qwen4 metadata fixtures in tests/fixtures/qwen4_moe/ come from
+mlx-community/Qwen4-35B-A3B-4bit-text at revision
+a273992c21ffb7ce7fdfd67c360a6497d5bb364f. The model card declares Apache-2.0.
+Source URLs, digests and the fixture-only line-ending normalization are recorded
+in that directory. No checkpoint weights are redistributed here.
+
 The following directories contain third-party source redistributed inside this
 repository. Each keeps its upstream license text alongside the code.
 

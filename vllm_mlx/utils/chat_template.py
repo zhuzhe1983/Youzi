@@ -1275,13 +1275,55 @@ def _disjuncts(expr, nodes) -> list:
     return [expr]
 
 
+def _conjuncts(expr, nodes) -> list:
+    if isinstance(expr, nodes.And):
+        return _conjuncts(expr.left, nodes) + _conjuncts(expr.right, nodes)
+    return [expr]
+
+
+def _is_presence_guard(expr, tested: str, nodes) -> bool:
+    """``x is defined`` / ``x is not none`` / bare ``x`` on the tested
+    variable: a conjunct that is true for every value worth validating, so
+    it never keeps a *valid* value out of the coercion's accepting arm."""
+    if isinstance(expr, nodes.Name):
+        return bool(expr.name == tested)
+    if isinstance(expr, nodes.Not):
+        inner = expr.node
+        return bool(
+            isinstance(inner, nodes.Test)
+            and inner.name in ("undefined", "none")
+            and isinstance(inner.node, nodes.Name)
+            and inner.node.name == tested
+        )
+    return bool(
+        isinstance(expr, nodes.Test)
+        and expr.name == "defined"
+        and isinstance(expr.node, nodes.Name)
+        and expr.node.name == tested
+    )
+
+
 def _guaranteed_membership(test, nodes):
     """Return the single ``<x> not in <y>`` Compare whose failure alone enters
     the block: the whole test, or one disjunct of an ``or`` whose every other
     disjunct is a definedness guard on the same variable (Hy3's ``not
-    reasoning_effort is defined or reasoning_effort not in [...]``). ``and``,
-    ``not`` and unrelated disjuncts make the block reachable for valid values
-    or skippable for invalid ones, so they disqualify the test."""
+    reasoning_effort is defined or reasoning_effort not in [...]``). Presence
+    guards on the same variable may be conjoined: they are true for every
+    nonempty effort name. Other conditions can bypass validation."""
+    if isinstance(test, nodes.And):
+        parts = _conjuncts(test, nodes)
+        comparisons = [part for part in parts if isinstance(part, nodes.Compare)]
+        if len(comparisons) != 1:
+            return None
+        found = _guaranteed_membership(comparisons[0], nodes)
+        if found is None:
+            return None
+        compare, tested = found
+        if all(
+            part is compare or _is_presence_guard(part, tested, nodes) for part in parts
+        ):
+            return found
+        return None
     parts = _disjuncts(test, nodes)
     compares = [
         part
@@ -2188,7 +2230,19 @@ def apply_chat_template(
         return prompt + "\nassistant:"
 
     if enable_thinking is None:
-        enable_thinking = "coder" not in model_name.lower()
+        native_effort = (chat_template_kwargs or {}).get("reasoning_effort")
+        native_levels = (
+            detect_native_reasoning_effort_levels(
+                getattr(template_applicator, "chat_template", None), tools=tools
+            )
+            if native_effort == "off"
+            else None
+        )
+        enable_thinking = (
+            False
+            if native_levels and "off" in native_levels
+            else "coder" not in model_name.lower()
+        )
 
     template_kwargs: dict = {
         "tokenize": False,

@@ -1,0 +1,26 @@
+{
+  "repo": "mlx-community/Qwen4-35B-A3B-4bit-text",
+  "revision": "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
+  "files": {
+    "config.json": {
+      "sha256": "6c98d643d765f5629cde25220040d47a4deced089c567901e10e6a0b3f575f45",
+      "url": "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/resolve/a273992c21ffb7ce7fdfd67c360a6497d5bb364f/config.json"
+    },
+    "chat_template.jinja": {
+      "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+      "url": "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/resolve/a273992c21ffb7ce7fdfd67c360a6497d5bb364f/chat_template.jinja",
+      "source_sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+      "normalization": "CRLF to LF"
+    },
+    "generation_config.json": {
+      "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+      "url": "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/resolve/a273992c21ffb7ce7fdfd67c360a6497d5bb364f/generation_config.json"
+    },
+    "tokenizer_config.json": {
+      "sha256": "21cbc1e03ec4c0fe7b5c6d6a575000c6cb30839a0149d5eaf7262a05ad4fbb5c",
+      "url": "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/resolve/a273992c21ffb7ce7fdfd67c360a6497d5bb364f/tokenizer_config.json",
+      "source_sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+      "normalization": "CRLF to LF"
+    }
+  }
+}

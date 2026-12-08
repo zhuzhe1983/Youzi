@@ -903,6 +903,13 @@ def _register_vendored_archs() -> None:
         else:
             _VENDORED_MODEL_TYPES.add("qwen4_exp")
 
+    if "qwen4_exp" in _VENDORED_MODEL_TYPES:
+        from mlx_lm.utils import MODEL_REMAPPING
+
+        MODEL_REMAPPING.setdefault("qwen4_moe", "qwen4_exp")
+        MODEL_REMAPPING.setdefault("qwen4_moe_text", "qwen4_exp")
+        _VENDORED_MODEL_TYPES.update({"qwen4_moe", "qwen4_moe_text"})
+
 
 def _is_vendored_arch_model(model_name: str) -> bool:
     """Return True if model's config.json declares a model_type we vendor."""
@@ -1817,6 +1824,14 @@ def _load_with_tokenizer_fallback(model_name: str, *, enable_dspark: bool = Fals
         model_path, enable_dspark=enable_dspark
     )
 
+    # Preserve per-module settings across the wrapper and per-head PLE layout.
+    config_path = model_path / "config.json"
+    if config_path.is_file():
+        checkpoint_config = json.loads(config_path.read_text())
+        qwen4_override = _qwen4_quantization_override(checkpoint_config)
+        if qwen4_override is not None:
+            model_config = {**(model_config or {}), **qwen4_override}
+
     # DeepSeek-style fp8 block checkpoints (Ling 3.0 fp8): mlx has no fp8
     # dtype, so ``mx.load`` cannot open the shards at all. Repack the
     # original e4m3 bytes + ue8m0 block scales into mlx's mxfp8 layout at
@@ -1896,6 +1911,59 @@ def _load_with_tokenizer_fallback(model_name: str, *, enable_dspark: bool = Fals
     else:
         raise ValueError(f"No tokenizer.json found in {model_path}")
     return model, tokenizer
+
+
+def _qwen4_quantization_override(config: dict) -> dict | None:
+    """Align mixed-precision paths with the Qwen4 wrapper and PLE shards."""
+    if config.get("model_type") not in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp"):
+        return None
+    quantization = config.get("quantization")
+    if not isinstance(quantization, dict) or not any(
+        key not in ("bits", "group_size", "mode") for key in quantization
+    ):
+        return None
+
+    translated = {}
+    per_head_tables = set()
+    for path, value in quantization.items():
+        if path.startswith("model.") or path == "lm_head":
+            path = "language_model." + path
+        translated[path] = value
+        if path.endswith("hyper_connection.input_mix_weight_down"):
+            # Converted checkpoints fuse block_inject_weight into these rows;
+            # sanitize splits it back out, so it shares the fused setting.
+            block = path.removesuffix("input_mix_weight_down")
+            translated.setdefault(block + "block_inject_weight", value)
+        prefix, _, head = path.rpartition(".")
+        if prefix.endswith(".ple.ple_embedding.ngram_embedding") and head.isdecimal():
+            per_head_tables.add(prefix)
+
+    text_config = config.get("text_config", config)
+    defaults = {
+        "bits": quantization["bits"],
+        "group_size": quantization["group_size"],
+        "mode": quantization.get("mode", "affine"),
+    }
+    for prefix in per_head_tables:
+        heads = (text_config.get("ngram_size", 3) - 1) * text_config.get(
+            "heads_per_ngram", 8
+        )
+        settings = []
+        for head in range(heads):
+            value = translated.pop(f"{prefix}.{head}", True)
+            settings.append(
+                False
+                if value is False
+                else defaults | (value if isinstance(value, dict) else {})
+            )
+        if any(value != settings[0] for value in settings[1:]):
+            raise ValueError(
+                f"Qwen4 PLE {prefix}: all heads must agree on quantization "
+                "bits, group_size, and mode before mapping to shards"
+            )
+        for shard in range(text_config.get("split_ngram_parts", 128)):
+            translated[f"{prefix}.shards.{shard}"] = settings[0]
+    return {"quantization": translated}
 
 
 def _deepseek_v4_quantization_override(

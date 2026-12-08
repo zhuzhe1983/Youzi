@@ -1197,7 +1197,7 @@ def _detect_metadata_config(
         )
     )
 
-    if "qwen4_exp" in model_types:
+    if model_types & {"qwen4_exp", "qwen4_moe", "qwen4_moe_text"}:
         settings.update(
             is_hybrid=True,
             is_hybrid_explicit=True,
@@ -1206,6 +1206,8 @@ def _detect_metadata_config(
             experimental=True,
         )
         reasons.append("experimental Qwen4-Exp hybrid MoE architecture")
+        if model_types & {"qwen4_moe", "qwen4_moe_text"}:
+            settings["is_text_only"] = True
     elif "qwen3_5_moe" in model_types:
         settings.update(
             is_hybrid=True,
