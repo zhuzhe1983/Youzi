@@ -6,9 +6,11 @@ other worktrees' uncommitted work.
 
 ## User contract
 
-Simple and Professional chat advertise five built-in function tools through the
+Simple and Professional chat advertise file and media function tools through the
 same native executor used alongside MCP: `youzi_models`, `youzi_load_model`,
-`youzi_generate_image`, `youzi_synthesize_speech`, `youzi_create_storybook`.
+`youzi_generate_image`, `youzi_speech_voices`, `youzi_synthesize_speech`,
+`youzi_video_capabilities`, `youzi_generate_video`, `youzi_create_storybook`
+and `youzi_save_html`.
 These are native tools, not a separately hosted MCP server. Existing tool opt-outs
 are preserved when the service is attached after chat initialization.
 
@@ -19,13 +21,34 @@ A tool argument cannot approve itself. Loading does not restart chat; same-lane
 audio can replace a previous audio model, and memory admission may reject a load.
 No claim is made that arbitrary models remain resident under all memory pressure.
 
-Generated PNG, WAV and HTML files belong to the initiating task even if selection
-changes while a call is awaiting completion. HTML accepts structured text and
+Generated files belong to the initiating task even if selection
+changes while a call is awaiting completion. Storybook HTML accepts structured text and
 same-task managed image/audio artifact IDs, escapes text and embeds media with a
 fixed CSP. No arbitrary path reads, remote URLs or executable HTML/scripts.
 Limits: 1–8 pages, 20 MiB per embedded asset, 64 MiB per book. The ordinary tool
 budget remains 3; an actual local multimodal tool call unlocks 24 total calls
 once, only with the full generation suite enabled.
+
+### HTML pages and games
+
+The previous registry could save template storybooks but had no tool for a
+normal HTML page or game. Model discovery never saved a file; a successful
+discovery receipt must not be presented as file creation.
+
+The HTML save tool accepts a plain .html filename and complete UTF-8 source,
+including inline CSS and JavaScript, and uses the existing managed artifact
+store. It does not query/load a media model, open the file, execute code, fetch
+resources, choose filesystem paths or overwrite an existing artifact. Each
+successful call returns the real artifact/file IDs and filename; chat renders
+the document card from that receipt and the matching current-task record.
+Failure never returns a saved receipt. Saved pages open only through the
+existing user-operated document action.
+
+HTML is limited to 256,000 UTF-8 bytes. Names are limited to 120 characters;
+paths, hidden names, non-HTML extensions, control characters and unknown fields
+are rejected. The storybook template and its media-ID/CSP restrictions remain
+unchanged. Saving source does not establish that the page is correct or offline;
+test the generated document before making those claims.
 
 Video generation, audio interpretation/STT and a dedicated image-description
 tool are not implemented here. Existing vision attachments remain separate.

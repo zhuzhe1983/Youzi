@@ -18,6 +18,9 @@ struct YouziLocalModelToolsTests {
         lazy var preferences = UserDefaults(suiteName: suite)!
         deinit { UserDefaults.standard.removePersistentDomain(forName: suite) }
         var loads = 0
+        var catalogQueries = 0
+        var snapshotQueries = 0
+        var savedContentTypes: [String] = []
         var generations = 0
         var capturedSize: String?
         var capturedImage: ImageGenerationOptions?
@@ -32,14 +35,15 @@ struct YouziLocalModelToolsTests {
         let png = Data([137, 80, 78, 71, 13, 10, 26, 10, 0])
         let wav = Data("RIFF0000WAVE0000".utf8)
         lazy var tools = YouziLocalModelTools(dependencies: .init(
-            catalog: { [self] in [image, speech, missing] + additionalModels },
-            snapshot: { [self] in snapshot },
+            catalog: { [self] in catalogQueries += 1; return [image, speech, missing] + additionalModels },
+            snapshot: { [self] in snapshotQueries += 1; return snapshot },
             load: { [self] entry in loads += 1; if loadFails { return false }; ready.insert(entry.alias); return true },
             image: { [self] prompt, entry, options in generatedWith.append(entry.alias); generations += 1; capturedSize = options.size; capturedImage = options; if let imageError { throw imageError }; return GeneratedImage(pngData: png, prompt: prompt, isEdit: false, parameters: imageParameters) },
             speech: { [self] _, entry, voice in generatedWith.append(entry.alias); generations += 1; capturedVoice = voice; return SynthesizedAudio(data: wav, contentType: "audio/wav") },
             context: { [self] in context },
-            save: { [self] data, name, _, kind, context in
+            save: { [self] data, name, contentType, kind, context in
                 let id = UUID()
+                savedContentTypes.append(contentType)
                 saved[id] = (.init(id: id, name: name, kind: kind, mime: kind == .image ? "image/png" : "audio/wav", data: data), context)
                 return .init(artifactID: id, fileID: UUID(), name: name)
             },
@@ -88,6 +92,77 @@ struct YouziLocalModelToolsTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         throw YouziLocalModelTools.Failure.generation_failed
+    }
+
+    @Test("HTML pages preserve their executable source and return a task-owned file receipt without model discovery")
+    func saveHTML() async throws {
+        let f = Fixture()
+        let html = """
+        <!doctype html><meta charset="utf-8"><title>2048 小游戏</title>
+        <style>button { color: orange; }</style>
+        <button id="tile">2</button>
+        <script>document.querySelector('#tile').onclick = e => e.target.textContent *= 2;</script>
+
+        """
+        let result = try await f.call("youzi_save_html", ["filename": "2048小游戏.html", "html": html])
+        let receipt = try json(result)
+        let id = try #require((receipt["artifact_id"] as? String).flatMap(UUID.init(uuidString:)))
+        let saved = try #require(f.saved[id])
+        #expect(!result.isError && receipt["saved"] as? Bool == true)
+        #expect(receipt["filename"] as? String == "2048小游戏.html")
+        #expect((receipt["file_id"] as? String).flatMap(UUID.init(uuidString:)) != nil)
+        #expect(saved.0.data == Data(html.utf8) && saved.0.kind == .document)
+        #expect(saved.1 == f.context && f.savedContentTypes == ["public.html"])
+        #expect(f.catalogQueries == 0 && f.snapshotQueries == 0)
+        #expect(f.loads == 0 && f.generations == 0 && f.tools.approval.pending == nil)
+    }
+
+    @Test("HTML saving rejects paths, hidden files, non-HTML extensions and ambiguous names",
+          arguments: ["../a.html", "/tmp/a.html", "folder/a.html", "folder\\a.html",
+                      ".hidden.html", ".html", "a.txt", "a:page.html", "a\n.html",
+                      " a.html", "a.html "])
+    func invalidHTMLName(name: String) async throws {
+        let f = Fixture()
+        let result = try await f.call("youzi_save_html", ["filename": name, "html": "<html>hello</html>"])
+        #expect(result.isError && f.saved.isEmpty && f.catalogQueries == 0)
+        #expect(try json(result)["saved"] == nil)
+    }
+
+    @Test("HTML content is bounded by UTF-8 bytes, not characters or the old media argument cap")
+    func htmlSizeBoundary() async throws {
+        let f = Fixture()
+        let allowed = "<!doctype html>" + String(repeating: "x", count: 140_000)
+        #expect(!(try await f.call("youzi_save_html", ["filename": "large.html", "html": allowed])).isError)
+        let tooLarge = String(repeating: "中", count: YouziLocalModelTools.maxHTMLBytes / 3 + 1)
+        let result = try await f.call("youzi_save_html", ["filename": "too-large.html", "html": tooLarge])
+        #expect(result.isError && f.saved.count == 1)
+        #expect(try json(result)["error"] as? String == "output_too_large")
+    }
+
+    @Test("HTML saving rejects malformed content, unknown fields and missing task context without a false receipt")
+    func htmlFailures() async throws {
+        let f = Fixture()
+        for args: [String: Any] in [
+            ["filename": "a.html", "html": " \n\t"],
+            ["filename": "a.html", "html": "<html>\0</html>"],
+            ["filename": "a.html", "html": 123],
+            ["filename": "a.html", "html": "<html>hello</html>", "path": "/tmp/a.html"],
+        ] {
+            #expect((try await f.call("youzi_save_html", args)).isError)
+        }
+        var dependencies = f.tools.dependencies
+        dependencies.context = { nil }
+        let unavailable = YouziLocalModelTools(dependencies: dependencies, preferences: f.preferences)
+        let missingTask = await unavailable.run(.init(id: "missing-task", name: "youzi_save_html",
+            arguments: #"{"filename":"a.html","html":"<html>hello</html>"}"#))
+        #expect(missingTask.isError && f.saved.isEmpty)
+        dependencies.context = { f.context }
+        dependencies.save = { _, _, _, _, _ in throw YouziLocalModelTools.Failure.file_unavailable }
+        let failedSave = await YouziLocalModelTools(dependencies: dependencies, preferences: f.preferences)
+            .run(.init(id: "failed-save", name: "youzi_save_html",
+                arguments: #"{"filename":"a.html","html":"<html>hello</html>"}"#))
+        #expect(failedSave.isError && f.saved.isEmpty)
+        #expect(try json(failedSave)["saved"] == nil)
     }
 
     @Test("Image controls are per-call and receipts use actual reported values")
@@ -570,7 +645,8 @@ struct YouziLocalModelToolsTests {
         let definitions = YouziLocalModelTools.definitions
         let encoded = try JSONEncoder().encode(definitions)
         #expect(try JSONDecoder().decode([ToolDefinition].self, from: encoded) == definitions)
-        #expect(definitions.count == 8)
+        #expect(definitions.count == 9)
+        #expect(definitions.contains { $0.function.name == "youzi_save_html" })
         #expect(definitions.contains { $0.function.name == "youzi_generate_video" })
         #expect(definitions.contains { $0.function.name == "youzi_video_capabilities" })
         #expect(ChatViewModel.toolExecutionBudget(enabled: definitions) == 24)

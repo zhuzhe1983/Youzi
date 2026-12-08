@@ -14,7 +14,8 @@ struct YouziChatArtifactTests {
         ("youzi_generate_image", YouziArtifactKind.image),
         ("youzi_synthesize_speech", .audio),
         ("youzi_generate_video", .video),
-        ("youzi_create_storybook", .document)
+        ("youzi_create_storybook", .document),
+        ("youzi_save_html", .document)
     ])
     func persistedReceipt(tool: String, kind: YouziArtifactKind) throws {
         let artifact = YouziArtifact(taskID: UUID(), title: "Generated file", kind: kind, fileID: UUID())

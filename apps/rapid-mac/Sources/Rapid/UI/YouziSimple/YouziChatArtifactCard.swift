@@ -30,7 +30,7 @@ enum YouziChatArtifactReceipt {
         case "youzi_generate_image": expectedKind = .image
         case "youzi_synthesize_speech": expectedKind = .audio
         case "youzi_generate_video": expectedKind = .video
-        case "youzi_create_storybook": expectedKind = .document
+        case "youzi_create_storybook", "youzi_save_html": expectedKind = .document
         default: return nil
         }
         guard let taskID, let result, result.role == .tool,
