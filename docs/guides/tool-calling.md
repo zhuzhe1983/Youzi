@@ -109,6 +109,16 @@ rapid-mlx serve mlx-community/Qwen3-4B-4bit \
   --enable-auto-tool-choice --tool-call-parser qwen
 ```
 
+For `qwen3_coder_xml`, integer parameters accept exactly integral decimal values
+such as `680.0` and `6.8e2`. Fractional or non-finite values remain available for
+schema validation; large integers retain their precision.
+
+The parser rejects ambiguous bare XML values that absorb an undeclared sibling
+parameter. Complete JSON-quoted strings preserve literal XML markers. A rejected
+stream may already contain an incomplete call header; clients must assemble and
+validate the arguments before executing a tool. Final recovery preserves the
+rejection.
+
 ### Llama
 
 ```bash

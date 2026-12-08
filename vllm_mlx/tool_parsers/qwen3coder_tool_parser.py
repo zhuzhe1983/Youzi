@@ -29,6 +29,7 @@ import logging
 import re
 import uuid
 from collections.abc import Sequence
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..api.tool_calling import _decode_json_like, _schema_type
@@ -40,6 +41,16 @@ from .abstract_tool_parser import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Keep the historical float-range bound when accepting integral decimals.
+_MAX_INTEGER_EXPONENT = 308
+
+
+def _is_complete_json_string(value: str) -> bool:
+    try:
+        return isinstance(json.loads(value), str)
+    except json.JSONDecodeError:
+        return False
 
 
 def _generate_tool_id() -> str:
@@ -111,7 +122,20 @@ def _convert_param_value(
         try:
             return int(param_value)
         except (ValueError, TypeError):
+            pass
+        # Use decimal arithmetic so integral spellings such as 680.0 are
+        # accepted without rounding large or fractional arguments.
+        try:
+            decimal_value = Decimal(param_value)
+        except (InvalidOperation, TypeError, ValueError):
             return param_value
+        if (
+            decimal_value.is_finite()
+            and decimal_value.adjusted() <= _MAX_INTEGER_EXPONENT
+            and decimal_value == decimal_value.to_integral_value()
+        ):
+            return int(decimal_value)
+        return param_value
     elif param_type.startswith(("num", "float", "double")):
         try:
             return float(param_value)
@@ -273,6 +297,7 @@ class Qwen3CoderToolParser(ToolParser):
         self.in_param_name: str | None = None
         self._legacy_raw_stream = False
         self._legacy_raw_param_count = 0
+        self._ambiguous_parameter_rejected = False
 
     def _emit_string_increment(self, param_name: str, value_text: str) -> str:
         """Return a JSON fragment for the safe (already-final) portion of an
@@ -396,6 +421,10 @@ class Qwen3CoderToolParser(ToolParser):
         if not self._legacy_raw_stream:
             return None
         result = self.extract_tool_calls(model_output, request=request)
+        if self._ambiguous_parameter_rejected:
+            # Filtered call indices cannot identify an already emitted header.
+            # Never attach a later accepted sibling's arguments to that header.
+            return None
         if not result.tools_called or not result.tool_calls:
             return None
         if self.current_tool_index >= len(result.tool_calls):
@@ -455,6 +484,31 @@ class Qwen3CoderToolParser(ToolParser):
             or []
         )
         for p_name, p_value in parsed:
+            if (
+                param_config
+                and self.parameter_prefix in p_value
+                and self.parameter_end_token in p_value
+                and not (
+                    p_value.lstrip().startswith('"')
+                    and _is_complete_json_string(p_value)
+                )
+                and split_marked_parameters(
+                    f"<parameter={p_name}>{p_value}</parameter>",
+                    r"<parameter=([^>]+)>",
+                    self.parameter_end_token,
+                    valid_names=set(param_config),
+                    reject_undeclared_siblings=True,
+                )
+                is None
+            ):
+                # Bare payload and an undeclared sibling are indistinguishable.
+                # Quoted JSON strings are unambiguous and remain byte-exact.
+                self._ambiguous_parameter_rejected = True
+                logger.warning(
+                    "qwen3_coder_xml: rejecting an ambiguous undeclared "
+                    "parameter; no rewritten arguments will be executed"
+                )
+                return None
             param_dict[p_name] = _convert_param_value(
                 p_value, p_name, param_config, function_name
             )
@@ -662,6 +716,7 @@ class Qwen3CoderToolParser(ToolParser):
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> ExtractedToolCallInformation:
+        self._ambiguous_parameter_rejected = False
         if self.tool_call_prefix not in model_output:
             return ExtractedToolCallInformation(
                 tools_called=False, tool_calls=[], content=model_output
@@ -1115,11 +1170,14 @@ class Qwen3CoderToolParser(ToolParser):
                             tools = request.get("tools")
                         fc = tool_text[func_start : -len(self.function_end_token)]
                         parsed = self._parse_xml_function_call(fc, tools)
-                        args = parsed["arguments"] if parsed else "{}"
                         self.json_started = True
                         self.json_closed = True
                         self.in_function = False
                         self.accumulated_params = {}
+                        if parsed is None:
+                            # A rejected parse is not a valid no-argument call.
+                            return None
+                        args = parsed["arguments"]
                         self.prev_tool_call_arr.append(
                             {"name": self.current_function_name, "arguments": args}
                         )
@@ -1177,7 +1235,17 @@ class Qwen3CoderToolParser(ToolParser):
                 if si == -1:
                     break
                 param_starts.append(si)
-                si += len(self.parameter_prefix)
+                header_end = tool_text.find(">", si + len(self.parameter_prefix))
+                if header_end == -1:
+                    break
+                close = self._find_parameter_close(tool_text, header_end + 1)
+                if close >= 0:
+                    si = close + len(self.parameter_end_token)
+                else:
+                    value = tool_text[header_end + 1 :]
+                    if value.lstrip().startswith('"'):
+                        break
+                    si = header_end + 1
 
             tools = None
             if self._streaming_request:

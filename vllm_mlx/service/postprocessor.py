@@ -3955,7 +3955,11 @@ class StreamingPostProcessor:
                         )
                     )
                     self.tool_calls_detected = True
-            else:
+            elif (
+                getattr(self.tool_parser, "_ambiguous_parameter_rejected", False)
+                is not True
+            ):
+                # Explicit rejection must not be undone by another wire parser.
                 # Cross-format fallback. The configured streaming parser is bound to
                 # ONE wire format; ``parse_tool_calls`` in ``api/tool_calling.py``
                 # scans every known format and recovers calls the per-parser path

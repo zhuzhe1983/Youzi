@@ -13,8 +13,7 @@ SSOT and routes both entrypoints (``cli.py``'s ``rapid-mlx serve`` and
 ``rapid-mlx serve`` banner reads the same SSOT via
 ``vllm_mlx.cli._auth_feature_str``. These tests call into both helpers
 directly so a refactor that drops the env-var branch fails them;
-mutation-testing the production code (removing the ``or`` clause)
-flips them red.
+Explicit blank values fail closed; omitted values preserve anonymous mode.
 
 A live-subprocess test boots a real ``rapid-mlx serve`` with the
 bearer in env-only and asserts: (a) ``psutil.Process.cmdline()`` —
@@ -76,14 +75,93 @@ def test_api_key_neither_set_is_none(monkeypatch):
     assert _resolve_api_key(argv_value=None) is None
 
 
-def test_api_key_empty_string_argv_falls_back_to_env(monkeypatch):
-    """Edge case: an empty ``--api-key ""`` should not silently disable
-    auth when the env var is set. The ``or`` short-circuit means env
-    wins because empty string is falsy."""
+@pytest.mark.parametrize("key", ["", " ", "\t\r\n", "\u2003"])
+@pytest.mark.parametrize("env_key", [None, "", "ENV_FALLBACK"])
+def test_api_key_blank_argv_is_rejected(monkeypatch, key, env_key):
     from vllm_mlx.server import _resolve_api_key
 
-    monkeypatch.setenv("RAPID_MLX_API_KEY", "ENV_FALLBACK")
-    assert _resolve_api_key(argv_value="") == "ENV_FALLBACK"
+    monkeypatch.delenv("RAPID_MLX_API_KEY", raising=False)
+    if env_key is not None:
+        monkeypatch.setenv("RAPID_MLX_API_KEY", env_key)
+    with pytest.raises(ValueError, match="--api-key must be a non-empty string"):
+        _resolve_api_key(key)
+
+
+@pytest.mark.parametrize("key", ["", " ", "\t\r\n", "\u2003"])
+def test_api_key_blank_env_is_rejected(monkeypatch, key):
+    from vllm_mlx.server import _resolve_api_key
+
+    monkeypatch.setenv("RAPID_MLX_API_KEY", key)
+    with pytest.raises(
+        ValueError, match="RAPID_MLX_API_KEY must be a non-empty string"
+    ):
+        _resolve_api_key(None)
+    assert _resolve_api_key("ARGV_SECRET") == "ARGV_SECRET"
+
+
+def test_api_key_nonblank_value_is_not_modified(monkeypatch):
+    from vllm_mlx.server import _resolve_api_key
+
+    monkeypatch.setenv("RAPID_MLX_API_KEY", " secret ")
+    assert _resolve_api_key(None) == " secret "
+    assert _resolve_api_key(" other ") == " other "
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "server"])
+@pytest.mark.parametrize("source", ["argv", "env"])
+@pytest.mark.parametrize("key", ["", " ", "\t\r\n"])
+def test_blank_key_rejected_before_startup(
+    monkeypatch, capsys, entrypoint, source, key
+):
+    from vllm_mlx import cli, server
+    from vllm_mlx.routes import video
+
+    def unexpected_startup(*args, **kwargs):
+        pytest.fail("invalid key reached runtime configuration")
+
+    monkeypatch.setattr(video, "configure_video_jobs", unexpected_startup)
+    monkeypatch.delenv("RAPID_MLX_API_KEY", raising=False)
+    options = ["--api-key", key] if source == "argv" else []
+    if source == "env":
+        monkeypatch.setenv("RAPID_MLX_API_KEY", key)
+    with pytest.raises(SystemExit) as error:
+        if entrypoint == "cli":
+            cli.serve_command(
+                cli.build_parser().parse_args(["serve", "example", *options])
+            )
+        else:
+            monkeypatch.setattr(sys, "argv", ["server", *options])
+            server.main()
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "must be a non-empty string" in message
+    assert "to run without authentication" in message
+
+
+def test_blank_key_cli_validation_does_not_import_mlx():
+    """Configuration errors must remain usable before GPU dependency probes."""
+    code = """
+import sys
+from types import SimpleNamespace
+from vllm_mlx.cli import serve_command
+try:
+    serve_command(SimpleNamespace(api_key=""))
+except SystemExit as exc:
+    assert exc.code == 2
+else:
+    raise AssertionError("blank key was accepted")
+assert "vllm_mlx.server" not in sys.modules
+assert not any(name == "mlx" or name.startswith("mlx.") for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=os.path.dirname(os.path.dirname(__file__)),
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # ---------------------------------------------------------------------------

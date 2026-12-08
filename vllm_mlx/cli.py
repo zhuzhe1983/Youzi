@@ -3221,6 +3221,14 @@ def serve_command(args):
     import os
     import sys
 
+    from .middleware.auth import _resolve_api_key
+
+    try:
+        _resolve_api_key(getattr(args, "api_key", None))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
     if bounds_error := _vision_pixel_bounds_error(
         getattr(args, "vision_min_pixels", 0),
         getattr(args, "vision_max_pixels", 0),

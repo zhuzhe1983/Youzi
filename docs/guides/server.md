@@ -51,7 +51,7 @@ flag visible in `rapid-mlx serve --help`, grouped by category — lives in the
 | `--listen-fd` | Adopt a pre-bound listening socket (3-1023) from a supervisor instead of binding; `--host`/`--port` are then ignored (see the socket-activation section below) | None |
 | `--log-level` | Log level for Python logging and uvicorn (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | INFO |
 | `--served-model-name` | Model name reported by the API; when unset the `model` argument is used | None |
-| `--api-key` | API key for authentication (falls back to `RAPID_MLX_API_KEY`) | None |
+| `--api-key` | Non-empty API key (falls back to `RAPID_MLX_API_KEY`); explicit empty or whitespace-only values stop startup with an error | None |
 | `--cors-origins` | Allowed CORS origins (also via `RAPID_MLX_CORS_ALLOW_ORIGINS`) | `*` (all origins) |
 | `--trusted-hosts` | Opt-in Host-header allowlist; non-matching requests get HTTP 400 | None (not enforced) |
 | `--rate-limit` | Requests per minute per client (0 = disabled) | 0 |

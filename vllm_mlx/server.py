@@ -305,24 +305,6 @@ _api_key: str | None = None
 _auth_warning_logged: bool = False
 
 
-def _resolve_api_key(argv_value: str | None) -> str | None:
-    """Resolve the effective API key with env-var fallback.
-
-    Argv-inline (``--api-key X``) wins for backwards-compat with
-    existing scripts; otherwise we fall back to the ``RAPID_MLX_API_KEY``
-    env var. The env-var form keeps the bearer key out of ``argv``
-    (visible to ``ps -ef`` for any local user) — this is the path
-    rapid-desktop's sidecar shim uses to avoid the codex BLOCKER #3
-    "bearer-in-shell-history" leak.
-
-    Exposed at module scope (not buried inside ``main()``) so the
-    env-fallback contract is directly unit-testable without booting
-    a model — a regression here is the bug the dogfood-v0.8.2 finding
-    #3 exposed, so a test-via-the-real-code path matters.
-    """
-    return argv_value or os.environ.get("RAPID_MLX_API_KEY")
-
-
 # Per-request body size cap (DoS defense). 0 disables. Resolved from
 # CLI ``--max-request-bytes`` / ``RAPID_MLX_MAX_REQUEST_BYTES`` and
 # pushed into ``ServerConfig.max_request_bytes`` via ``_sync_config``;
@@ -1533,6 +1515,7 @@ def configure_cors_from_env(
 # Auth and rate limiting — moved to middleware/auth.py
 from .middleware.auth import (  # noqa: E402
     RateLimiter,  # noqa: F401
+    _resolve_api_key,  # noqa: F401 — legacy server re-export
     check_rate_limit,  # noqa: F401
     configure_rate_limiter,  # noqa: F401
     verify_api_key,  # noqa: F401
@@ -3474,6 +3457,11 @@ Examples:
     )
 
     args = parser.parse_args()
+
+    try:
+        _resolve_api_key(args.api_key)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from .routes.video import configure_video_jobs
 
