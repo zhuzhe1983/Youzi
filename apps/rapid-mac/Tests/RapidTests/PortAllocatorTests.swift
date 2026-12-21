@@ -136,14 +136,50 @@ struct PortAllocatorTests {
         #expect(PortAllocator.canBind(port: port, host: host))
     }
 
+    @Test("The editor detects a wildcard listener and rechecks a recommendation taken before the click")
+    func checkAndSaveLiveRecommendation() throws {
+        let name = "YouziPortEditor.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let other = try #require(listener(host: "0.0.0.0"))
+        defer { close(other.fd) }
+        defaults.set(other.port, forKey: ModelServicePreference.portKey)
+        var draft = ModelServicePortDraft(defaults: defaults, environment: [:])
+        draft.check(ownedPort: nil)
+        guard case .conflict(let blocked, let suggested?) = draft.status else {
+            Issue.record("Missing recommendation for a live wildcard listener")
+            return
+        }
+        #expect(blocked == other.port)
+        #expect(suggested != other.port)
+        let newcomer = try #require(listener(port: suggested))
+        defer { close(newcomer.fd) }
+        let accepted = draft.save(recommendation: suggested, ownedPort: nil)
+        #expect(!accepted)
+        #expect(ModelServicePreference.port(in: defaults) == other.port)
+        #expect(draft.text == String(other.port))
+        guard case .conflict(_, let replacement?) = draft.status else {
+            Issue.record("The next available port should be offered")
+            return
+        }
+        #expect(replacement != suggested)
+        #expect(PortAllocator.availableForService(replacement))
+        let saved = draft.save(recommendation: replacement, ownedPort: nil)
+        #expect(saved)
+        #expect(ModelServicePreference.port(in: defaults) == replacement)
+        #expect(fcntl(other.fd, F_GETFD) != -1)
+        #expect(fcntl(newcomer.fd, F_GETFD) != -1)
+    }
+
     @MainActor
     @Test("A pinned-port failure reaches the affected chat and expires on the next state change")
     func pinnedPortFailureReachesChat() throws {
         let alias = "qwen4-35b"
         let server = ServerManager(testingState: .starting(alias: alias))
-        server.reportUnavailablePorts(alias: alias, candidates: [8000], chinese: true, environment: [:])
+        server.reportUnavailablePorts(alias: alias, candidates: [8000], chinese: true, environment: [:]) { $0 == 8003 }
         let message = try #require(server.portFailureMessage(for: alias))
         #expect(message.contains("8000"))
+        #expect(message.contains("8003"))
         #expect(message.contains("设置 → 模型服务"))
         #expect(server.portFailureMessage(for: "other-model") == nil)
         let chat = ChatViewModel(server: server, persistsConversations: false)
@@ -155,15 +191,18 @@ struct PortAllocatorTests {
         server._testSetState(.starting(alias: alias))
         server._testSetState(.crashed(alias: alias, message: "unrelated failure"))
         #expect(server.portFailureMessage(for: alias) == nil)
-        server.reportUnavailablePorts(alias: alias, candidates: [8000, 8001], chinese: false, environment: [:])
+        server.reportUnavailablePorts(alias: alias, candidates: PortAllocator.legacyFallbackPorts,
+                                      chinese: false, environment: [:]) { $0 == 8010 }
         let automatic = try #require(server.portFailureMessage(for: alias))
         #expect(automatic.contains("Settings → Model service"))
         #expect(!automatic.contains("8000"))
+        #expect(automatic.contains("8010"))
         server.reportUnavailablePorts(alias: alias, candidates: [8100], chinese: false,
-                                      environment: ["RAPID_DESKTOP_PORT": "8100"])
+                                      environment: ["RAPID_DESKTOP_PORT": "8100"]) { $0 == 8102 }
         let overridden = try #require(server.portFailureMessage(for: alias))
         #expect(overridden.contains("RAPID_DESKTOP_PORT"))
         #expect(overridden.contains("8100"))
+        #expect(overridden.contains("8102"))
         #expect(!overridden.contains("Settings"))
     }
 

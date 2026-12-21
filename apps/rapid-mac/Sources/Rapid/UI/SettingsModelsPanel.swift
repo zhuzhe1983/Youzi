@@ -88,43 +88,37 @@ struct SettingsModelsPanel: View {
 }
 
 struct SettingsModelServicePanel: View {
+    @Binding var portDraft: ModelServicePortDraft
     @Environment(ServerManager.self) private var server
     @Environment(YouziI18nConfig.self) private var i18n
-    @AppStorage(ModelServicePreference.portKey) private var preferredPort = 0
-    @State private var portText = ""
-    @State private var portError: String?
     var body: some View {
         VStack(alignment: .leading, spacing: RapidTheme.Space.lg) {
             SectionHeader(i18n.text(zh: "模型服务", en: "Model service"),
                           subtitle: i18n.text(zh: "向本机其他应用提供已加载的本地模型。", en: "Expose loaded local models to other apps on this Mac."), emphasis: .page)
             SettingsSection(i18n.text(zh: "模型服务", en: "Model service")) {
                 VStack(alignment: .leading, spacing: 16) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack {
-                            endpoint
-                            Spacer(minLength: 12)
-                            copyAddressButton
+                    if case .ready = server.state {
+                        ViewThatFits(in: .horizontal) {
+                            HStack {
+                                endpoint
+                                Spacer(minLength: 12)
+                                copyAddressButton
+                            }
+                            VStack(alignment: .leading, spacing: 8) { endpoint; copyAddressButton }
                         }
-                        VStack(alignment: .leading, spacing: 8) { endpoint; copyAddressButton }
+                    } else {
+                        Text(i18n.text(zh: "服务就绪后可复制本机地址。", en: "The local address will appear when the service is ready."))
+                            .font(RapidFont.caption).foregroundStyle(.secondary)
                     }
-                    HStack {
-                        Text(i18n.text(zh: "服务端口", en: "Port")).font(RapidFont.bodyEmphasis)
-                        Spacer()
-                        TextField(i18n.text(zh: "自动", en: "Auto"), text: $portText)
-                            .textFieldStyle(.roundedBorder).frame(width: 100)
-                            .accessibilityIdentifier("Settings.Models.Service.Port")
-                    }
-                    if let portError { Text(portError).foregroundStyle(.red).font(RapidFont.caption) }
+                    DesktopServerPortField(server: server, inSettings: true, draft: $portDraft)
                     Divider()
                     SettingsEmbeddedAPISecurityPanel()
-                    Text(i18n.text(zh: "仅本机访问。鉴权在保存后立即生效；端口和新 Key 在下次启动服务时生效。", en: "Local access only. Authentication applies immediately on Save; port and new keys apply on the next service start."))
+                    Text(i18n.text(zh: "仅限本机访问。鉴权设置保存后立即生效。端口和新 Key 在下次启动服务时生效。", en: "Local access only. Authentication changes apply on Save. The port and new keys take effect on the next service start."))
                         .font(RapidFont.caption).foregroundStyle(.secondary)
                 }
             }
             SettingsServedModelsPanel()
         }
-        .onAppear { portText = preferredPort == 0 ? "" : String(preferredPort) }
-        .onChange(of: portText) { _, _ in applyPort() }
     }
 
     private var endpoint: some View {
@@ -139,17 +133,6 @@ struct SettingsModelServicePanel: View {
             NSPasteboard.general.setString(ModelAPIAccess.baseURL(port: server.activePort), forType: .string)
         }
         .accessibilityIdentifier("Settings.Models.Service.CopyAddress")
-    }
-
-    private func applyPort() {
-        let text = portText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { preferredPort = 0; portError = nil; return }
-        guard let value = Int(text), (1024...65535).contains(value) else {
-            portError = i18n.text(zh: "请输入 1024–65535 的整数，或留空使用自动端口。", en: "Enter an integer from 1024 to 65535, or leave blank for automatic allocation.")
-            return
-        }
-        preferredPort = value
-        portError = nil
     }
 }
 

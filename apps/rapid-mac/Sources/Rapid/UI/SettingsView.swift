@@ -404,8 +404,9 @@ struct SettingsView: View {
         @Environment(AppearanceConfig.self) private var appearance: AppearanceConfig?
         @Environment(YouziI18nConfig.self) private var i18n: YouziI18nConfig?
         let selection: CategorySelection
-        let content: (Category) -> Content
+        let content: (Category, Binding<ModelServicePortDraft>) -> Content
 
+        @State private var portDraft = ModelServicePortDraft()
         @State private var hasSavedRecently = false
         @State private var isSaving = false
         @State private var saveFailed = false
@@ -413,7 +414,7 @@ struct SettingsView: View {
 
         init(
             selection: CategorySelection,
-            @ViewBuilder content: @escaping (Category) -> Content
+            @ViewBuilder content: @escaping (Category, Binding<ModelServicePortDraft>) -> Content
         ) {
             self.selection = selection
             self.content = content
@@ -427,7 +428,7 @@ struct SettingsView: View {
                 let column = max(0, min(available, RapidTheme.Layout.pageMaxWidth))
                 VStack(spacing: 0) {
                     ScrollView {
-                        content(selected)
+                        content(selected, $portDraft)
                             .frame(maxWidth: column, alignment: .leading)
                             .padding(RapidTheme.Space.xl)
                             .padding(.bottom, 24)
@@ -469,7 +470,7 @@ struct SettingsView: View {
                             .padding(.vertical, 4)
                         }
                         .buttonStyle(.rapidPrimary)
-                        .disabled(isSaving)
+                        .disabled(isSaving || (selected == .modelService && portDraft.hasChanges && !portDraft.canSave))
                         .accessibilityIdentifier("Settings.SaveButton")
                     }
                     .padding(.horizontal, RapidTheme.Space.xl)
@@ -478,6 +479,7 @@ struct SettingsView: View {
                 }
             }
             .background(RapidTheme.surfaceCanvas)
+            .onChange(of: portDraft.text) { _, _ in hasSavedRecently = false }
         }
 
         @MainActor
@@ -489,6 +491,10 @@ struct SettingsView: View {
             let revision = UUID()
             saveRevision = revision
             defer { isSaving = false }
+            if selection.selected == .modelService, portDraft.hasChanges {
+                guard portDraft.save(ownedPort: server?.ownedServicePort) else { return }
+                server?.didSaveServicePort()
+            }
             UserDefaults.standard.synchronize()
             appearance?.apply()
             NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: nil)
@@ -576,8 +582,8 @@ struct SettingsView: View {
             // incoming panels alive together, which makes model loading appear
             // on top of the previous category and makes a valid click look
             // ignored until the cross-fade catches up.
-            DetailCanvas(selection: categorySelection) { category in
-                detailPanel(for: category)
+            DetailCanvas(selection: categorySelection) { category, portDraft in
+                detailPanel(for: category, portDraft: portDraft)
             }
         }
         .frame(minWidth: Self.minWindowWidth, minHeight: Self.minWindowHeight)
@@ -685,14 +691,14 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func detailPanel(for category: Category) -> some View {
+    private func detailPanel(for category: Category, portDraft: Binding<ModelServicePortDraft>) -> some View {
         switch Category.railDestination(for: category) {
         case .modelLoading:
             modelsPanel
         case .modelFiles:
             SettingsModelManagementPanel()
         case .modelService:
-            SettingsModelServicePanel()
+            SettingsModelServicePanel(portDraft: portDraft)
         case .instructions:
             instructionsPanel
         case .memory:

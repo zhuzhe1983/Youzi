@@ -66,6 +66,7 @@ struct ConnectToolsView: View {
     var readiness: ModelReadiness? = nil
     var onReadinessAction: (ModelReadiness.Action) -> Void = { _ in }
     @State private var integrationTargets: [IntegrationTarget] = []
+    @State private var portDraft = ModelServicePortDraft()
     @State private var showsConnectionDetails = false
     @State private var showsMoreIntegrations = false
 
@@ -193,7 +194,7 @@ struct ConnectToolsView: View {
     @ViewBuilder
     var cardContent: some View {
         VStack(alignment: .leading, spacing: RapidTheme.Space.xl) {
-            DesktopServerPortField()
+            DesktopServerPortField(server: server, draft: $portDraft)
             // Honest about readiness rather than presenting a
             // half-filled template as a working config. The sheet is
             // always reachable (see ChatView's empty-state CTA), so

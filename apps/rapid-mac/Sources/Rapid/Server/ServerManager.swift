@@ -263,28 +263,39 @@ final class ServerManager {
     }
 
     func reportUnavailablePorts(
-        alias: String, candidates: [Int], chinese: Bool, environment: [String: String]
+        alias: String, candidates: [Int], chinese: Bool, environment: [String: String],
+        isAvailable: (Int) -> Bool = PortAllocator.availableForService
     ) {
         isOperating = false
         startedAt = nil
         startupByteMonitor?.stop()
         startupByteMonitor = nil
+        let next = PortAllocator.recommendation(excluding: candidates, isAvailable: isAvailable)
+        let suggested = next.map(String.init) ?? (chinese ? "其他空闲端口" : "a free port")
         let message: String
         if let port = ModelServicePreference.environmentPort(in: environment) {
             message = chinese
-                ? "本机端口 \(port) 不可用。请更改或取消 RAPID_DESKTOP_PORT，再重启柚子。"
-                : "Local port \(port) is unavailable. Change or unset RAPID_DESKTOP_PORT, then restart Youzi."
-        } else if candidates.count == 1, let port = candidates.first {
-            message = chinese
-                ? "端口 \(port) 不可用。请在「设置 → 模型服务」更换端口后重试。"
-                : "Port \(port) is unavailable. Change it in Settings → Model service."
+                ? "端口 \(port) 不可用。请将 RAPID_DESKTOP_PORT 改为 \(suggested) 或取消该变量，再重启柚子。"
+                : "Port \(port) is unavailable. Set RAPID_DESKTOP_PORT to \(suggested) or unset it, then restart Youzi."
         } else {
+            let problem: String
+            if candidates.count == 1, let port = candidates.first {
+                problem = chinese ? "端口 \(port) 不可用。" : "Port \(port) is unavailable."
+            } else {
+                problem = chinese ? "自动端口均不可用。" : "All automatic ports are unavailable."
+            }
             message = chinese
-                ? "没有找到可用的本机端口。请在「设置 → 模型服务」中指定一个空闲端口，再加载模型。"
-                : "No local port is available. Set a free port in Settings → Model service, then reload the model."
+                ? "\(problem)请在「设置 → 模型服务」改用 \(suggested)，再加载模型。"
+                : "\(problem) Choose \(suggested) in Settings → Model service, then reload the model."
         }
         state = .crashed(alias: alias, message: message)
         portFailure = ResidentLoadFailure(alias: alias, message: message)
+    }
+
+    func didSaveServicePort() {
+        // Only dismiss a port-related launch failure. A live service keeps
+        // serving its current address until its next start.
+        if portFailure != nil, child == nil { state = .idle }
     }
 
     /// Models currently held by the one sidecar process, plus total process
@@ -986,6 +997,16 @@ final class ServerManager {
     /// the 8000…8009 legacy window) the value is republished so
     /// ChatViewModel re-targets the chat client URL.
     private(set) var activePort: Int = PortSweep.defaultPort
+
+    /// activePort also has a pre-launch default and survives child exit.
+    /// Neither is evidence that this instance is using a busy port.
+    var ownedServicePort: Int? {
+        guard child != nil else { return nil }
+        switch state {
+        case .starting, .ready: return activePort
+        case .missing, .idle, .crashed, .stopped: return nil
+        }
+    }
 
     /// Issue #17 desktop-half: active bearer secret. Generated or restored
     /// by ``start()`` under the user's lifetime policy and handed to the child via the

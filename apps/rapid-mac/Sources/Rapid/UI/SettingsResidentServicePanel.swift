@@ -135,8 +135,7 @@ struct ResidentServiceSlotList: View {
                 }
             }
             if let portFailure {
-                Text(portFailure).font(RapidFont.caption).foregroundStyle(.red)
-                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                ServicePortFailureNotice(message: portFailure)
             }
             if let failure = error ?? settings.loadError {
                 Text(failure).font(RapidFont.caption).foregroundStyle(.red)

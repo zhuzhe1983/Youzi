@@ -81,6 +81,27 @@ enum PortAllocator {
         return nil
     }
 
+    /// Settings and recommendations must never run the orphan sweep in allocate().
+    static func availableForService(_ port: Int) -> Bool {
+        canBind(port: port, host: "127.0.0.1")
+    }
+
+    /// Prefer a nearby number, then the familiar desktop ranges. Exclude every
+    /// failed candidate even if a listener exits between the two checks.
+    static func recommendation(
+        excluding failed: [Int], isAvailable: (Int) -> Bool = availableForService
+    ) -> Int? {
+        let range = ModelServicePreference.portRange
+        let last = failed.max() ?? 0
+        let nearby = range.contains(last) ? (1...10).map { last + $0 } : []
+        var seen = Set(failed)
+        for port in nearby + legacyFallbackPorts + defaultCandidatePorts
+        where range.contains(port) && seen.insert(port).inserted {
+            if isAvailable(port) { return port }
+        }
+        return nil
+    }
+
     /// On Darwin SO_REUSEADDR lets a loopback bind succeed alongside an
     /// existing wildcard listener. During a cold start the desktop can then
     /// keep polling that other service over a persistent HTTP connection.

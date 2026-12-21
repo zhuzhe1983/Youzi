@@ -119,7 +119,12 @@ struct YouziScenarioModelPicker: View {
                 HStack { ProgressView().controlSize(.small); Text(i18n.text(zh: "正在读取已下载模型…", en: "Reading downloaded models…")) }
                     .font(RapidFont.caption)
             }
-            if let error { Text(error).font(RapidFont.caption).foregroundStyle(.orange) }
+            if let failure = server.portFailure,
+               entries.contains(where: { $0.kind == selectedKind && $0.alias == failure.alias }) {
+                ServicePortFailureNotice(message: failure.message) { presented = false }
+            } else if let error {
+                Text(error).font(RapidFont.caption).foregroundStyle(.orange)
+            }
             ScrollView {
                 LazyVStack(spacing: 4) {
                     let choices = entries.filter { $0.kind == selectedKind && $0.cached && !$0.isRemote }
@@ -205,8 +210,9 @@ struct YouziScenarioModelPicker: View {
                     residencyVerified = await server.refreshResidency()
                     residencyCheckedAt = .now
                 } else {
-                    error = server.portFailureMessage(for: entry.alias)
-                        ?? i18n.text(zh: "模型未能启动，请在模型设置中查看详情。", en: "Model could not start. See model settings for details.")
+                    error = server.portFailureMessage(for: entry.alias) == nil
+                        ? i18n.text(zh: "模型未能启动，请在模型设置中查看详情。", en: "Model could not start. See model settings for details.")
+                        : nil
                 }
             }
         } label: {
