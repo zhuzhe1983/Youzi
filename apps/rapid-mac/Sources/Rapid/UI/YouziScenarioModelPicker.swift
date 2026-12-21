@@ -205,7 +205,8 @@ struct YouziScenarioModelPicker: View {
                     residencyVerified = await server.refreshResidency()
                     residencyCheckedAt = .now
                 } else {
-                    error = i18n.text(zh: "模型未能启动，请在模型设置中查看详情。", en: "Model could not start. See model settings for details.")
+                    error = server.portFailureMessage(for: entry.alias)
+                        ?? i18n.text(zh: "模型未能启动，请在模型设置中查看详情。", en: "Model could not start. See model settings for details.")
                 }
             }
         } label: {

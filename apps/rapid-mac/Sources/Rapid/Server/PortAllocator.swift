@@ -1,35 +1,10 @@
 import Foundation
 import Darwin
 
-/// Picks a free TCP port for ``rapid-mlx serve`` to bind on. The
-/// historical desktop assumed :8000 was always available and crashed
-/// the spawn when a user's vite / jupyter / fastapi held it (the
-/// ownership-verified ``PortSweep`` correctly REFUSES to kill those
-/// foreign processes, which is why "just run lsof + kill" isn't a
-/// fix). v0.5.6 walks a 10-port window so a foreign collision causes
-/// the child to land on :8001 / :8002 / … instead of dying.
-///
-/// Algorithm — for each candidate ``7659 … 7668`` (fallback ``8000 … 8009``):
-///   1. Run ``PortSweep.sweep(port:)`` so a rapid-owned orphan from a
-///      previous run gets reaped first (cross-version
-///      compatibility — rapid-mlx pre-0.7.3 doesn't always SIGTERM
-///      cleanly on parent Force-Quit).
-///   2. Open a ``SOCK_STREAM`` socket, ``setsockopt SO_REUSEADDR``
-///      so lingering TIME_WAIT sockets from the previous bind don't
-///      block us, then ``bind`` to ``127.0.0.1:<candidate>``.
-///   3. First bind that returns success wins — close the probe
-///      socket and return the port.
-///
-/// A bind-probe is preferred over checking ``lsof`` because it sees
-/// every socket state the kernel knows about (LISTEN, TIME_WAIT,
-/// CLOSE_WAIT) and surfaces kernel-level restrictions like reserved
-/// ranges. ``lsof`` is fast but only sees processes the caller can
-/// inspect.
-///
-/// Returns ``nil`` when every candidate is held by a non-rapid
-/// process — the caller (``ServerManager.start``) surfaces a banner
-/// and stops, giving the user an actionable error rather than a
-/// silent "exited with status 1".
+/// Probe Youzi's configured port or walk the automatic candidates. A foreign
+/// listener must never share a port with the sidecar. An HTTP connection
+/// opened during model startup could otherwise stay connected to that listener
+/// even after the sidecar binds to loopback.
 enum PortAllocator {
     /// 10-port window. 7659-7668 is R M L X on a phone keypad — a
     /// port almost nothing else wants, unlike 8000 which every
@@ -39,9 +14,8 @@ enum PortAllocator {
     static let defaultCandidatePorts: [Int] = Array(7659...7668)
     static let legacyFallbackPorts: [Int] = Array(8000...8009)
 
-    /// Ports the allocator probes, in order. Normally the fixed
-    /// ``defaultCandidatePorts`` window; a ``RAPID_DESKTOP_PORT`` env
-    /// override collapses it to a single pinned port.
+    /// Youzi tries 8000...8009 unless a preference or RAPID_DESKTOP_PORT
+    /// pins the service to one port.
     ///
     /// #455 — test-harness isolation only. When several dogfood-isolated
     /// copies of the .app run in parallel on one host they otherwise all
@@ -92,13 +66,7 @@ enum PortAllocator {
     /// Returns the first port in ``candidatePorts`` that ``rapid-mlx``
     /// can bind to, or ``nil`` if every candidate is held by a
     /// foreign process.
-    static func allocate() -> Int? {
-        allocate(candidates: candidatePorts, host: "127.0.0.1")
-    }
-
-    /// Test-seam — accept arbitrary candidate list + host. Production
-    /// callers go through ``allocate()`` above.
-    static func allocate(candidates: [Int], host: String) -> Int? {
+    static func allocate(candidates: [Int] = candidatePorts, host: String = "127.0.0.1") -> Int? {
         for candidate in candidates {
             // Sweep rapid-owned orphans on THIS candidate before
             // probing. A foreign process is left untouched (the
@@ -113,39 +81,44 @@ enum PortAllocator {
         return nil
     }
 
-    /// Open a fresh socket, set ``SO_REUSEADDR``, bind to
-    /// ``host:port``, close. Returns true iff bind succeeded.
-    /// ``SO_REUSEADDR`` is critical — without it, a TIME_WAIT socket
-    /// from the previous rapid-mlx instance (the upgrade race the
-    /// user hit on v0.5.4 → v0.5.5) would return EADDRINUSE for ~60 s.
+    /// On Darwin SO_REUSEADDR lets a loopback bind succeed alongside an
+    /// existing wildcard listener. During a cold start the desktop can then
+    /// keep polling that other service over a persistent HTTP connection.
     static func canBind(port: Int, host: String) -> Bool {
         guard (1...65_535).contains(port) else { return false }
-        let parsedHost = inet_addr(host)
-        guard parsedHost != INADDR_NONE else { return false }
+        let address = inet_addr(host)
+        guard address != INADDR_NONE else { return false }
+        let result = probeBind(port: port, address: address, reuse: false)
+        guard result == EADDRINUSE else { return result == 0 }
 
+        // TIME_WAIT after a quick restart also blocks an exclusive bind.
+        // With reuse enabled test both exact addresses independently. A live
+        // listener on either one still blocks its own address.
+        return probeBind(port: port, address: address, reuse: true) == 0
+            && probeBind(port: port, address: INADDR_ANY, reuse: true) == 0
+    }
+
+    /// Bind only. These probes never call listen, connect or pass their file
+    /// descriptors to the server. The service itself stays on 127.0.0.1.
+    private static func probeBind(port: Int, address: in_addr_t, reuse: Bool) -> Int32 {
         let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard sock >= 0 else { return false }
+        guard sock >= 0 else { return errno }
         defer { close(sock) }
-
-        var yes: Int32 = 1
-        setsockopt(
-            sock, SOL_SOCKET, SO_REUSEADDR,
-            &yes, socklen_t(MemoryLayout<Int32>.size)
-        )
+        if reuse {
+            var yes: Int32 = 1
+            guard setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes,
+                             socklen_t(MemoryLayout<Int32>.size)) == 0 else { return errno }
+        }
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = UInt16(port).bigEndian
-        // 127.0.0.1 — never bind 0.0.0.0 from a desktop app; that
-        // would expose rapid-mlx to the LAN without consent.
-        addr.sin_addr.s_addr = parsedHost
+        addr.sin_addr.s_addr = address
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-
-        let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        return withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 ? 0 : errno
             }
         }
-        return bindResult == 0
     }
 }

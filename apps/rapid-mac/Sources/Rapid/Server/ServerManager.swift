@@ -249,7 +249,43 @@ final class ServerManager {
     // MARK: - Public state (read by SwiftUI)
 
     /// Current lifecycle phase. Drives all UI state controls.
-    private(set) var state: ServerState
+    private(set) var state: ServerState {
+        didSet { portFailure = nil }
+    }
+
+    // Only the desktop's own port guidance may replace the generic startup
+    // error in a saved conversation. Never forward arbitrary engine output.
+    private(set) var portFailure: ResidentLoadFailure?
+
+    func portFailureMessage(for alias: String) -> String? {
+        guard let portFailure, portFailure.alias == alias else { return nil }
+        return portFailure.message
+    }
+
+    func reportUnavailablePorts(
+        alias: String, candidates: [Int], chinese: Bool, environment: [String: String]
+    ) {
+        isOperating = false
+        startedAt = nil
+        startupByteMonitor?.stop()
+        startupByteMonitor = nil
+        let message: String
+        if let port = ModelServicePreference.environmentPort(in: environment) {
+            message = chinese
+                ? "本机端口 \(port) 不可用。请更改或取消 RAPID_DESKTOP_PORT，再重启柚子。"
+                : "Local port \(port) is unavailable. Change or unset RAPID_DESKTOP_PORT, then restart Youzi."
+        } else if candidates.count == 1, let port = candidates.first {
+            message = chinese
+                ? "端口 \(port) 不可用。请在「设置 → 模型服务」更换端口后重试。"
+                : "Port \(port) is unavailable. Change it in Settings → Model service."
+        } else {
+            message = chinese
+                ? "没有找到可用的本机端口。请在「设置 → 模型服务」中指定一个空闲端口，再加载模型。"
+                : "No local port is available. Set a free port in Settings → Model service, then reload the model."
+        }
+        state = .crashed(alias: alias, message: message)
+        portFailure = ResidentLoadFailure(alias: alias, message: message)
+    }
 
     /// Models currently held by the one sidecar process, plus total process
     /// memory against its configured ceiling.
@@ -3018,12 +3054,10 @@ final class ServerManager {
         // shape hard-coded :8000 and surfaced rapid-mlx's own
         // "Port 8000 is already in use" stderr as a generic crash —
         // common when the user runs vite / jupyter / fastapi on the
-        // same machine. ``PortAllocator`` walks 7659..7668 first
-        // (then 8000..8009 as legacy fallback) and picks the first
-        // port not held by a foreign process.
+        // same machine. Youzi respects a pinned port or walks 8000...8009.
         //
         // Run OFF the main actor. ``allocate()`` is blocking work by
-        // nature: per candidate port it forks ``lsof`` (+ one ``ps``
+        // nature: per candidate port it forks netstat (+ one ps
         // per pid it finds) and, when it finds a rapid-owned orphan,
         // waits out a SIGTERM grace before probing the bind. Calling
         // that synchronously from this @MainActor method froze the UI
@@ -3047,8 +3081,10 @@ final class ServerManager {
         // port. Awaiting it here keeps launch responsive while making a spawn
         // and a sweep mutually exclusive.
         await PortSweep.awaitLaunchSweep()
+        let environment = ProcessInfo.processInfo.environment
+        let candidates = ModelServicePreference.candidatePorts(environment: environment)
         let allocated = await Task.detached(priority: .userInitiated) {
-            PortAllocator.allocate()
+            PortAllocator.allocate(candidates: candidates)
         }.value
         // A quit can land while we were parked on the allocator above. Spawning
         // now would put a child on the far side of `beginShutdown`, so nothing
@@ -3058,11 +3094,8 @@ final class ServerManager {
             return
         }
         guard let resolvedPort = allocated else {
-            isOperating = false
-            state = .crashed(
-                alias: trimmedAlias,
-                message: "Couldn't start the model — another app may already be using what Youzi needs to run. Quit other local AI apps (LM Studio, Ollama) or development servers, then click Restart."
-            )
+            reportUnavailablePorts(alias: trimmedAlias, candidates: candidates,
+                                   chinese: YouziI18nConfig.shared.isChinese, environment: environment)
             return
         }
         activePort = resolvedPort

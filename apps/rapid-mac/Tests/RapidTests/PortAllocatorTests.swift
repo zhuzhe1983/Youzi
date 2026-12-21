@@ -6,20 +6,13 @@ import Darwin
 /// Contract for ``PortAllocator`` — the v0.5.6 fix for "rapid-mlx
 /// crashed mid-chat because vite/jupyter holds :8000."
 ///
-/// The allocator is intentionally side-effecting (it shells out to
-/// ``lsof`` via ``PortSweep`` and binds real sockets), so these tests
-/// run against real ephemeral sockets on the test host rather than
-/// against a mock. To keep the test isolated from whatever the test
-/// host is actually doing, each case picks its own port window in
-/// the ephemeral high range (60000+) so a developer running rapid-mlx
-/// in another terminal can't false-fail us.
+/// Exercise Darwin's real bind and listen behavior away from the live
+/// model service. The allocator must work with orphan cleanup disabled.
 @Suite("PortAllocator — v0.5.6 fallback contract")
 struct PortAllocatorTests {
 
-    /// Pin a port by holding a real LISTEN socket on it. Returned
-    /// closure releases. Tests use this to make a candidate port
-    /// "look busy" to the allocator.
-    private func pin(port: Int, host: String = "127.0.0.1") -> (() -> Void)? {
+    /// A port of zero lets the kernel choose an unused port.
+    private func listener(port: Int = 0, host: String = "127.0.0.1") -> (fd: Int32, port: Int)? {
         let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard sock >= 0 else { return nil }
         var yes: Int32 = 1
@@ -37,13 +30,17 @@ struct PortAllocatorTests {
             }
         }
         guard bindOk == 0 else { close(sock); return nil }
-        // ``listen`` makes the port appear as LISTEN to lsof — a
-        // bare bind would still occupy the port at the bind-probe
-        // layer, but lsof skips non-LISTEN sockets and we want the
-        // sweep's lsof query to surface this pid (or skip it, since
-        // it's not rapid-owned). LISTEN is the realistic shape.
-        _ = Darwin.listen(sock, 1)
-        return { close(sock) }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(sock, $0, &length) }
+        }
+        guard named == 0, Darwin.listen(sock, 1) == 0 else { close(sock); return nil }
+        return (sock, Int(UInt16(bigEndian: addr.sin_port)))
+    }
+
+    private func pin(port: Int) -> (() -> Void)? {
+        guard let socket = listener(port: port) else { return nil }
+        return { close(socket.fd) }
     }
 
     @Test("Empty candidate list returns nil")
@@ -94,6 +91,80 @@ struct PortAllocatorTests {
             host: "127.0.0.1"
         )
         #expect(result == nil)
+    }
+
+    @Test("A wildcard listener blocks a pinned loopback port and automatic allocation skips it")
+    func wildcardListenerConflictsWithLoopback() throws {
+        let other = try #require(listener(host: "0.0.0.0"))
+        defer { close(other.fd) }
+        let spare = try #require(listener())
+        close(spare.fd)
+        let host = "127.0.0.1"
+        #expect(!PortAllocator.canBind(port: other.port, host: host))
+        #expect(PortAllocator.allocate(candidates: [other.port], host: host) == nil)
+        #expect(PortAllocator.allocate(candidates: [other.port, spare.port], host: host) == spare.port)
+        #expect(fcntl(other.fd, F_GETFD) != -1)
+    }
+
+    @Test("A stopped service can immediately reuse its port while the old connection drains")
+    func restartDuringTimeWait() throws {
+        let host = "127.0.0.1"
+        let port: Int
+        do {
+            let server = try #require(listener())
+            defer { close(server.fd) }
+            port = server.port
+            let client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            try #require(client >= 0)
+            defer { close(client) }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(port).bigEndian
+            addr.sin_addr.s_addr = inet_addr(host)
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            let result = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            try #require(result == 0)
+            let peer = accept(server.fd, nil, nil)
+            try #require(peer >= 0)
+            // Close the server end first so its port enters TIME_WAIT.
+            close(peer)
+        }
+        #expect(PortAllocator.canBind(port: port, host: host))
+    }
+
+    @MainActor
+    @Test("A pinned-port failure reaches the affected chat and expires on the next state change")
+    func pinnedPortFailureReachesChat() throws {
+        let alias = "qwen4-35b"
+        let server = ServerManager(testingState: .starting(alias: alias))
+        server.reportUnavailablePorts(alias: alias, candidates: [8000], chinese: true, environment: [:])
+        let message = try #require(server.portFailureMessage(for: alias))
+        #expect(message.contains("8000"))
+        #expect(message.contains("设置 → 模型服务"))
+        #expect(server.portFailureMessage(for: "other-model") == nil)
+        let chat = ChatViewModel(server: server, persistsConversations: false)
+        chat.devSeedMessages([ChatMessage(role: .assistant, status: .streaming)])
+        chat.finishWithStartupFailure(placeholderIndex: 0, alias: alias)
+        #expect(chat.messages.first?.content == message)
+        #expect(chat.messages.first?.status == .failed)
+        #expect(!chat.isStreaming)
+        server._testSetState(.starting(alias: alias))
+        server._testSetState(.crashed(alias: alias, message: "unrelated failure"))
+        #expect(server.portFailureMessage(for: alias) == nil)
+        server.reportUnavailablePorts(alias: alias, candidates: [8000, 8001], chinese: false, environment: [:])
+        let automatic = try #require(server.portFailureMessage(for: alias))
+        #expect(automatic.contains("Settings → Model service"))
+        #expect(!automatic.contains("8000"))
+        server.reportUnavailablePorts(alias: alias, candidates: [8100], chinese: false,
+                                      environment: ["RAPID_DESKTOP_PORT": "8100"])
+        let overridden = try #require(server.portFailureMessage(for: alias))
+        #expect(overridden.contains("RAPID_DESKTOP_PORT"))
+        #expect(overridden.contains("8100"))
+        #expect(!overridden.contains("Settings"))
     }
 
     @Test("canBind probes one port and reports honestly")

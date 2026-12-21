@@ -1585,7 +1585,8 @@ final class ChatViewModel {
             event: .abandoned,
             epoch: conversationEpoch
         )
-        let message = "Couldn't start \(alias). Try again, or pick a different model in the box below."
+        let message = server?.portFailureMessage(for: alias)
+            ?? "Couldn't start \(alias). Try again, or pick a different model in the box below."
         if var placeholder = currentMessage(index: placeholderIndex) {
             placeholder.status = .failed
             if placeholder.content.isEmpty { placeholder.content = message }

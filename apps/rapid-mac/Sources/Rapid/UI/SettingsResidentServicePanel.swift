@@ -74,6 +74,10 @@ struct ResidentServiceSlotList: View {
     private var remoteSlot: RemoteModelSlot { RemoteModelSlot(rawValue: slot.rawValue)! }
     private var remoteModels: [RemoteModelConfiguration] { settings.document.models.filter { $0.slot == remoteSlot } }
     private var allChoices: [ModelEntry] { entries.filter { slot.accepts($0) && !$0.isRemote } + remoteModels.map(\.entry) }
+    private var portFailure: String? {
+        guard let failure = server.portFailure, choices.contains(where: { $0.alias == failure.alias }) else { return nil }
+        return failure.message
+    }
     private func remote(_ entry: ModelEntry) -> RemoteModelConfiguration? { remoteModels.first { $0.alias == entry.alias } }
     private func title(_ entry: ModelEntry) -> String { remote(entry)?.displayName ?? entry.alias }
     private var choices: [ModelEntry] {
@@ -130,7 +134,13 @@ struct ResidentServiceSlotList: View {
                     }
                 }
             }
-            if let failure = error ?? settings.loadError { Text(failure).font(RapidFont.caption).foregroundStyle(.red) }
+            if let portFailure {
+                Text(portFailure).font(RapidFont.caption).foregroundStyle(.red)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            }
+            if let failure = error ?? settings.loadError {
+                Text(failure).font(RapidFont.caption).foregroundStyle(.red)
+            }
         }
         .onAppear { sync() }
         .onChange(of: settings.revision) { _, _ in sync() }
@@ -149,6 +159,7 @@ struct ResidentServiceSlotList: View {
         let ready = !entry.isRemote && YouziScenarioModels.isReady(entry, in: server.residency)
         let loading = loadingAlias == entry.alias || server.isResidentLoadInFlight(entry.alias)
         let failure = server.residentLoadFailures[entry.alias]
+        let loadFailed = failure != nil || server.portFailureMessage(for: entry.alias) != nil
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Label(title(entry), systemImage: entry.isRemote ? "network" : "desktopcomputer")
@@ -186,8 +197,8 @@ struct ResidentServiceSlotList: View {
                 } else {
                     Text(modelSize(entry)).font(RapidFont.caption).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(loading ? i18n.text(zh: "加载中", en: "Loading") : failure != nil ? i18n.text(zh: "加载失败", en: "Failed") : ready ? i18n.text(zh: "已加载", en: "Loaded") : i18n.text(zh: "未加载", en: "Not loaded"))
-                        .font(RapidFont.caption).foregroundStyle(failure != nil ? Color.red : ready ? Color.green : Color.secondary).fixedSize()
+                    Text(loading ? i18n.text(zh: "加载中", en: "Loading") : loadFailed ? i18n.text(zh: "加载失败", en: "Failed") : ready ? i18n.text(zh: "已加载", en: "Loaded") : i18n.text(zh: "未加载", en: "Not loaded"))
+                        .font(RapidFont.caption).foregroundStyle(loadFailed ? Color.red : ready ? Color.green : Color.secondary).fixedSize()
                     if !ready {
                         Button(i18n.text(zh: "加载", en: "Load")) { Task { await load(entry) } }
                             .disabled(loading || loadingAlias != nil)
@@ -219,6 +230,9 @@ struct ResidentServiceSlotList: View {
         defer { loadingAlias = nil }
         let success = await server.loadModelManually(entry)
         if success { await server.refreshResidency() }
-        else { error = server.residentLoadFailures[entry.alias]?.message ?? i18n.text(zh: "模型未能加载，请重试或查看日志。", en: "Could not load the model. Retry or check the logs.") }
+        else if server.portFailureMessage(for: entry.alias) == nil {
+            error = server.residentLoadFailures[entry.alias]?.message
+                ?? i18n.text(zh: "模型未能加载，请重试或查看日志。", en: "Could not load the model. Retry or check the logs.")
+        }
     }
 }
