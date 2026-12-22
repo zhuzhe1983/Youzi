@@ -281,36 +281,71 @@ def _is_ipv6_host(host: str) -> bool:
     return ":" in host
 
 
-def _port_preflight_or_die(host: str, port: int, *, model: str) -> None:
-    """Probe ``(host, port)`` AND — when ``host`` is a wildcard alias —
-    additionally probe ``("127.0.0.1", port)``. Print a friendly error
-    and ``sys.exit(1)`` on the first collision.
+def _port_collision_host(host: str, port: int) -> str | None:
+    """Return the first bind address that collides, or ``None`` if free.
 
-    Why both: macOS / Linux let a wildcard listener (``0.0.0.0`` or
-    ``""``) coexist with a more-specific loopback listener
-    (``127.0.0.1``) on the same port. v0.8.2 dogfood finding #2
-    reproduced the resulting PortSweep bypass: ``nc -l 127.0.0.1 11812``
-    + ``rapid-mlx serve --port 11812`` BOTH succeed, and
-    ``curl 127.0.0.1:11812/healthz`` returns HTTP 000 (kernel routes
-    loopback to nc, not rapid-mlx). The fix is to explicitly probe the
-    loopback address whenever the requested bind is wider than loopback.
-
-    Extracted from ``serve_command`` so the legacy
-    ``python -m vllm_mlx.server`` entrypoint can call it too without
-    duplicating the wildcard-alias / probe-loop logic — codex round-1
-    MAJOR on PR #848 (the dogfood-CLI fix had to land on both supported
-    entrypoints to actually close the bypass).
-
-    ``::1`` is intentionally NOT probed when the user binds an IPv4
-    wildcard: macOS treats v4 and v6 loopback as distinct stacks, and
-    uvicorn's IPv4 bind never collides with an IPv6 listener. When the
-    user EXPLICITLY binds an IPv6 host, we switch the probe family to
-    ``AF_INET6`` so the bind doesn't spuriously fail (codex round-1
-    MED #6 on PR #855 — pre-fix ``--host ::1`` raised ``OSError`` from
-    the ``AF_INET`` socket and was misreported as "port already in use").
+    Wildcard IPv4 binds also check loopback. Specific IPv4 binds check for
+    wildcard listeners when an exclusive bind fails with EADDRINUSE.
+    The sockets are probes only: each is closed before this function returns.
     """
+    import errno
     import socket
 
+    wildcard = host in _wildcard_host_aliases()
+    if wildcard:
+        hosts_to_probe: tuple[str, ...] = (host, "127.0.0.1")
+    elif sys.platform == "darwin" and not _is_ipv6_host(host):
+        # Only Darwin lets a reused specific-address bind succeed under a
+        # live wildcard listener. Elsewhere the wildcard probe would collide
+        # with unrelated listeners on other addresses.
+        hosts_to_probe = (host, "0.0.0.0")
+    else:
+        hosts_to_probe = (host,)
+
+    for probe_host in hosts_to_probe:
+        family = socket.AF_INET6 if _is_ipv6_host(probe_host) else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            if not wildcard and family == socket.AF_INET and probe_host == host:
+                try:
+                    probe.bind((probe_host, port))
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+                else:
+                    return None
+                # Allow TIME_WAIT, but check both addresses because reused
+                # specific binds can succeed under a live wildcard listener.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((probe_host, port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    return probe_host or "0.0.0.0"
+                raise
+    return None
+
+
+def _nearby_free_port(host: str, port: int) -> int | None:
+    """Check a bounded set of alternatives without claiming a new port."""
+    tried = {port}
+    for candidate in (
+        *range(port + 1, port + 11),
+        *range(8000, 8010),
+        *range(7659, 7669),
+    ):
+        if not 1024 <= candidate <= 65535 or candidate in tried:
+            continue
+        tried.add(candidate)
+        try:
+            if _port_collision_host(host, candidate) is None:
+                return candidate
+        except OSError:
+            break
+    return None
+
+
+def _port_preflight_or_die(host: str, port: int, *, model: str) -> None:
+    """Check overlapping binds before either serve entrypoint loads weights."""
     # Validate the port range up front. ``socket.bind()`` raises
     # ``OverflowError`` (NOT an ``OSError`` subclass) for a port outside
     # 0-65535, so the ``except OSError`` collision handler below would let
@@ -324,45 +359,20 @@ def _port_preflight_or_die(host: str, port: int, *, model: str) -> None:
         print(f"  Try a valid port: rapid-mlx serve {model} --port 8000")
         sys.exit(1)
 
-    wildcards = _wildcard_host_aliases()
-    if host in wildcards:
-        # Probe the requested wildcard FIRST (so a LAN-side port
-        # collision still surfaces the user-supplied host name in the
-        # error), then probe 127.0.0.1 to catch the loopback shadow.
-        hosts_to_probe: tuple[str, ...] = (host, "127.0.0.1")
+    try:
+        collision = _port_collision_host(host, port)
+    except OSError as exc:
+        print(f"\n  Error: Cannot bind {host or '0.0.0.0'}:{port}: {exc}")
+        sys.exit(1)
+    if collision is None:
+        return
+    print(f"\n  Error: Port {port} is already in use on {collision}.")
+    alternative = _nearby_free_port(host, port)
+    if alternative is not None:
+        print(f"  Try a different port: rapid-mlx serve {model} --port {alternative}")
     else:
-        hosts_to_probe = (host,)
-
-    for probe_host in hosts_to_probe:
-        # Pick the address family that matches the host string. IPv6
-        # literals (``::``, ``::1``, etc.) need ``AF_INET6`` or the bind
-        # raises before we can detect a real collision (codex r1 MED #6
-        # on PR #855). Everything else — IPv4 literals, wildcards
-        # (``0.0.0.0``, ``""``), the loopback-shadow probe ``127.0.0.1``
-        # — stays on ``AF_INET``.
-        family = socket.AF_INET6 if _is_ipv6_host(probe_host) else socket.AF_INET
-        # ``with`` guarantees the preflight socket is closed on every
-        # exit path — including OSError during ``bind``. The previous
-        # form called ``_sock.close()`` only on the success branch,
-        # which leaked the fd whenever the bind raised (e.g. when
-        # running under a test harness that catches ``SystemExit``).
-        with socket.socket(family, socket.SOCK_STREAM) as _sock:
-            _sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                _sock.bind((probe_host, port))
-            except OSError:
-                # Surface the host we actually collided on so the user
-                # can distinguish "LAN port busy" from "loopback port
-                # already claimed by another rapid-mlx / nc / proxy".
-                # Use the empty-string-friendly display name so
-                # ``--host ""`` shows up as ``0.0.0.0`` rather than a
-                # confusing bare quote.
-                display_host = probe_host or "0.0.0.0"
-                print(f"\n  Error: Port {port} is already in use on {display_host}.")
-                print(
-                    f"  Try a different port: rapid-mlx serve {model} --port {port + 1}"
-                )
-                sys.exit(1)
+        print("  Choose another available port with --port.")
+    sys.exit(1)
 
 
 def _print_port_collision_and_exit(
@@ -517,24 +527,10 @@ def _port_is_busy(host: str, port: int) -> bool:
     gets uvicorn's diagnostic + non-zero exit, just no friendly hint),
     a probe-side raise that masks uvicorn's failure is not.
     """
-    import errno
-    import socket
-
-    if not isinstance(host, str) or not host:
-        # uvicorn accepts ``host=""`` as the wildcard alias, but
-        # ``socket.bind(("", port))`` works on AF_INET — pre-normalize
-        # to avoid a probe-side ``TypeError`` for non-string hosts
-        # (sentinel values, configured-via-env edge cases).
-        host = "0.0.0.0"
-
+    if not isinstance(host, str):
+        return False
     try:
-        family = socket.AF_INET6 if _is_ipv6_host(host) else socket.AF_INET
-        with socket.socket(family, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                probe.bind((host, port))
-            except OSError as exc:
-                return exc.errno == errno.EADDRINUSE
+        return _port_collision_host(host, port) is not None
     except BaseException:
         # Outer guard: ANY probe-side failure (socket constructor,
         # gaierror, host normalization, etc.) MUST NOT mask the caller's
@@ -544,7 +540,23 @@ def _port_is_busy(host: str, port: int) -> bool:
         # not corrupt the supervisor-facing failure signal; the caller's
         # ``raise`` will re-deliver any interrupt on the next event loop.
         return False
-    return False
+
+
+def _alias_in_canonical_case(model: str) -> str:
+    """Map ``Qwen4-35B`` to the alias ``qwen4-35b``; return anything else as is."""
+    if os.path.exists(model):
+        return model
+    from vllm_mlx.model_aliases import alias_ignoring_case
+    from vllm_mlx.user_aliases import UserAliasError
+
+    try:
+        canonical = alias_ignoring_case(model)
+    except UserAliasError:
+        return model  # the resolver reports a broken user alias file
+    if canonical is None:
+        return model
+    print(f"  Note: model aliases are lowercase; using {canonical}.")
+    return canonical
 
 
 def _print_unknown_model_help(name: str, *, full_path_example: str) -> None:
@@ -9255,9 +9267,11 @@ def chat_command(args):
     # truncates the response — producing zero usable output for a brand-new
     # user. ``--think`` opts back in for users who explicitly want to see
     # reasoning traces; ``--no-think`` is preserved as the legacy form.
-    extra: dict = {}
-    if not args.think:
-        extra["enable_thinking"] = False
+    #
+    # ``--think`` sends an explicit True: with the field omitted the server
+    # treats a plain chat turn as having no thinking preference and turns
+    # reasoning off itself, so the flag would do nothing.
+    extra: dict = {"enable_thinking": bool(args.think)}
 
     import time
 
@@ -13100,6 +13114,7 @@ def main():
         from vllm_mlx.model_aliases import RetiredModelAliasError, resolve_model
         from vllm_mlx.user_aliases import UserAliasError
 
+        args.model = _alias_in_canonical_case(args.model)
         try:
             resolved = resolve_model(args.model)
         except (RetiredModelAliasError, UserAliasError) as exc:

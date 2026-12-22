@@ -676,9 +676,7 @@ def test_chat_command_repl_multi_turn(monkeypatch, capsys):
         ns.base_url = f"http://127.0.0.1:{port}"
         ns.port = None
         ns.system = None
-        ns.think = (
-            True  # request the server-default behavior — no enable_thinking field sent
-        )
+        ns.think = True  # explicit opt-in
         ns.max_tokens = 50
         ns.temperature = 0.0
         ns.ready_timeout = 5
@@ -816,10 +814,8 @@ def test_chat_command_default_thinking_off_sends_enable_thinking_false(monkeypat
     assert "chat_template_kwargs" not in payloads[0]
 
 
-def test_chat_command_explicit_think_omits_enable_thinking_field(monkeypatch):
-    """``--think`` opts back into reasoning mode. We omit the
-    ``enable_thinking`` field entirely so the server falls back to its
-    own default (which is True on Qwen3-family templates)."""
+def test_chat_command_explicit_think_sends_enable_thinking_true(monkeypatch):
+    """An explicit --think flag must override a server default of no thinking."""
     canned = [_delta("ok")]
     with _fake_server(canned) as (port, payloads):
         inputs = iter(["q", "exit"])
@@ -835,7 +831,7 @@ def test_chat_command_explicit_think_omits_enable_thinking_field(monkeypatch):
         ns.response_timeout = 5
         ns.model = "qwen3.5-4b-4bit"
         cli.chat_command(ns)
-    assert "enable_thinking" not in payloads[0]
+    assert payloads[0].get("enable_thinking") is True
 
 
 def test_chat_subcommand_accepts_legacy_no_think_flag():
