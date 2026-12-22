@@ -1545,7 +1545,7 @@ from .middleware.auth import (
 install_exception_handlers(app)
 
 
-def _detect_native_tool_support() -> bool:
+def _detect_native_tool_support(parser_name: str | None = None) -> bool:
     """
     Detect if the active tool parser supports native tool format.
 
@@ -1555,17 +1555,19 @@ def _detect_native_tool_support() -> bool:
     Returns:
         True if native format should be preserved
     """
-    cfg = get_config()
-    if not cfg.enable_auto_tool_choice or not cfg.tool_call_parser:
-        return False
+    if parser_name is None:
+        cfg = get_config()
+        if not cfg.enable_auto_tool_choice or not cfg.tool_call_parser:
+            return False
+        parser_name = cfg.tool_call_parser
 
     try:
-        parser_cls = ToolParserManager.get_tool_parser(cfg.tool_call_parser)
+        parser_cls = ToolParserManager.get_tool_parser(parser_name)
         return parser_cls.supports_native_format()
     except KeyError:
         # Parser not found - this is a configuration error, log as error
         logger.error(
-            f"Tool parser '{cfg.tool_call_parser}' not found. "
+            f"Tool parser '{parser_name}' not found. "
             f"Available parsers: {ToolParserManager.list_registered()}"
         )
         return False
@@ -2702,6 +2704,10 @@ async def _load_dynamic_resident_model(
             gpu_memory_utilization=_resident_gpu_memory_utilization,
             scheduler_config=SchedulerConfig(**scheduler_kwargs),
         )
+        # The resident's own template must be able to render tool history.
+        # Fall back to the primary parser only when the catalog has no override.
+        parser = profile.tool_call_parser if profile is not None else None
+        engine.preserve_native_tool_format = _detect_native_tool_support(parser)
         await engine.start()
         try:
             engine.generate_warmup()
