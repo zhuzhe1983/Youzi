@@ -113,8 +113,16 @@ def _convert_param_value(
     if param_type in ("string", "str", "text", "varchar", "char", "enum"):
         try:
             decoded = json.loads(param_value)
-        except (json.JSONDecodeError, TypeError):
-            decoded = None
+        except json.JSONDecodeError:
+            # A closing quote can be missing at EOS. Complete only a valid
+            # unfinished JSON string. A quoted run followed by more content
+            # (notably a Python docstring) is raw source, including its quotes.
+            if param_value.lstrip().startswith('"'):
+                try:
+                    return json.loads(param_value + '"')
+                except json.JSONDecodeError:
+                    pass
+            return param_value
         if isinstance(decoded, str):
             return decoded
         return param_value
@@ -294,6 +302,7 @@ class Qwen3CoderToolParser(ToolParser):
         self.prev_tool_call_arr = []
         self.in_param_emitted_chars = 0
         self.in_param_opened = False
+        self._streamed_json_prefix = ""
         self.in_param_name: str | None = None
         self._legacy_raw_stream = False
         self._legacy_raw_param_count = 0
@@ -336,7 +345,9 @@ class Qwen3CoderToolParser(ToolParser):
         safe_end = i
         while i < len(text):
             char = text[i]
-            if char == '"':
+            if char == '"' or (char == "<" and text.startswith("</parameter>", i)):
+                # A missing closing quote could otherwise stream XML tags.
+                # Literal tags in valid JSON are drained at the real close.
                 break
             if char != "\\":
                 i += 1
@@ -381,11 +392,15 @@ class Qwen3CoderToolParser(ToolParser):
         self, param_name: str, decoded_value: str
     ) -> str:
         """Emit newly decoded characters from an in-flight JSON string."""
-        if len(decoded_value) <= self.in_param_emitted_chars:
+        # Keep the same look-behind as the raw path. Short quoted prefixes
+        # can still be an opening phrase in source text, not a JSON wrapper.
+        safe_end = len(decoded_value) - len(self.parameter_end_token)
+        if safe_end <= self.in_param_emitted_chars:
             return ""
-        safe = decoded_value[self.in_param_emitted_chars :]
+        safe = decoded_value[self.in_param_emitted_chars : safe_end]
         inner = json.dumps(safe, ensure_ascii=False)[1:-1]
-        self.in_param_emitted_chars = len(decoded_value)
+        self.in_param_emitted_chars = safe_end
+        self._streamed_json_prefix = decoded_value[:safe_end]
         if not self.in_param_opened:
             self.in_param_opened = True
             prefix = "" if self.param_count == 0 else ", "
@@ -393,7 +408,12 @@ class Qwen3CoderToolParser(ToolParser):
         return inner
 
     def _close_string_increment(
-        self, param_name: str, full_value: str, param_config: dict
+        self,
+        param_name: str,
+        full_value: str,
+        param_config: dict,
+        *,
+        already_converted: bool = False,
     ) -> str:
         """Emit the closing fragment for an in-flight string param now that
         ``</parameter>`` has arrived. Handles both the long-string case
@@ -401,11 +421,15 @@ class Qwen3CoderToolParser(ToolParser):
         string case (opener never emitted; emit the whole ``"name": "value"``).
         """
         if not self.in_param_opened:
-            converted = _convert_param_value(
-                full_value,
-                param_name,
-                param_config,
-                self.current_function_name or "",
+            converted = (
+                full_value
+                if already_converted
+                else _convert_param_value(
+                    full_value,
+                    param_name,
+                    param_config,
+                    self.current_function_name or "",
+                )
             )
             serialized = json.dumps(converted, ensure_ascii=False)
             prefix = "" if self.param_count == 0 else ", "
@@ -417,8 +441,20 @@ class Qwen3CoderToolParser(ToolParser):
     def finalize_legacy_raw_stream(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> dict | None:
-        """Return the un-emitted JSON suffix for a deferred raw parameter."""
-        if not self._legacy_raw_stream:
+        """Flush a deferred raw value or a quoted value with complete XML."""
+        # An unterminated quote can hide the parameter closer from the
+        # incremental scanner. Only recover at EOS with a complete envelope.
+        if self._ambiguous_parameter_rejected:
+            return None
+        pending_quote = (
+            self.in_function
+            and self.json_started
+            and not self.json_closed
+            and re.search(
+                r"</parameter>\s*</function>\s*(?:</tool_call>)?\s*\Z", model_output
+            )
+        )
+        if not self._legacy_raw_stream and not pending_quote:
             return None
         result = self.extract_tool_calls(model_output, request=request)
         if self._ambiguous_parameter_rejected:
@@ -430,15 +466,39 @@ class Qwen3CoderToolParser(ToolParser):
         if self.current_tool_index >= len(result.tool_calls):
             return None
         current = result.tool_calls[self.current_tool_index]
+        if current["name"] != self.current_function_name:
+            return None
         arguments = json.loads(current["arguments"])
-        remaining = list(arguments.items())[self._legacy_raw_param_count :]
-        prefix = ", " if self._legacy_raw_param_count else ""
-        suffix = prefix + ", ".join(
-            f"{json.dumps(name)}: {json.dumps(value, ensure_ascii=False)}"
+        emitted = (
+            self._legacy_raw_param_count
+            if self._legacy_raw_stream
+            else self.param_count
+        )
+        remaining = list(arguments.items())[emitted:]
+        if (not self._legacy_raw_stream or self.in_param_opened) and not remaining:
+            return None
+        suffix = ""
+        if self.in_param_opened:
+            name, value = remaining.pop(0)
+            if (
+                name != self.in_param_name
+                or not isinstance(value, str)
+                or not value.startswith(self._streamed_json_prefix)
+            ):
+                return None
+            suffix = self._close_string_increment(
+                name, value, {}, already_converted=True
+            )
+        if (emitted or suffix) and remaining:
+            suffix += ", "
+        suffix += ", ".join(
+            f"{json.dumps(name, ensure_ascii=False)}: {json.dumps(value, ensure_ascii=False)}"
             for name, value in remaining
         )
         suffix += "}"
         self._legacy_raw_stream = False
+        self.json_closed = True
+        self.in_function = False
         tool_calls = [
             {
                 "index": self.current_tool_index,
@@ -480,10 +540,13 @@ class Qwen3CoderToolParser(ToolParser):
                 r"<parameter=([^>]+)>",
                 self.parameter_end_token,
                 valid_names=set(param_config) or None,
+                preserve_string_layout=True,
             )
             or []
         )
         for p_name, p_value in parsed:
+            if not _is_string_param(p_name, param_config):
+                p_value = p_value.strip()
             if (
                 param_config
                 and self.parameter_prefix in p_value
@@ -977,6 +1040,9 @@ class Qwen3CoderToolParser(ToolParser):
             # tool_choice=none cannot be overturned by model-authored markup.
             return {"content": delta_text}
 
+        if self._ambiguous_parameter_rejected:
+            return None
+
         if self._legacy_raw_stream:
             # An escaping-free raw XML string cannot distinguish a literal
             # complete close sequence from structure at an ordinary chunk
@@ -1309,8 +1375,19 @@ class Qwen3CoderToolParser(ToolParser):
                             if json_string_pending
                             else pv
                         )
+                        if self.in_param_opened and not close_value.startswith(
+                            self._streamed_json_prefix
+                        ):
+                            # The model appended raw text after a long quoted
+                            # run. An already-sent prefix cannot be retracted.
+                            # Never finish a call with spliced argument bytes.
+                            self._ambiguous_parameter_rejected = True
+                            return None
                         frag = self._close_string_increment(
-                            self.in_param_name, close_value, param_config
+                            self.in_param_name,
+                            close_value,
+                            param_config,
+                            already_converted=json_string_pending,
                         )
                         if frag:
                             json_fragments.append(frag)
@@ -1319,6 +1396,7 @@ class Qwen3CoderToolParser(ToolParser):
                         self.in_param_name = None
                         self.in_param_emitted_chars = 0
                         self.in_param_opened = False
+                        self._streamed_json_prefix = ""
                     else:
                         frag = (
                             self._emit_decoded_string_increment(

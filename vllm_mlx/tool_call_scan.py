@@ -217,13 +217,15 @@ def split_marked_parameters(
     valid_names: frozenset[str] | set[str] | None = None,
     *,
     reject_undeclared_siblings: bool = False,
+    preserve_string_layout: bool = False,
 ) -> list[tuple[str, str]] | None:
     """``(name, value)`` for each parameter in ``block``.
 
     ``opener`` must capture the parameter name in group 1. Values are
     stripped of surrounding whitespace: in these formats the newlines and
     indentation around a value are layout, not payload. Whitespace *inside*
-    a value is preserved.
+    a value is preserved. For Qwen XML, preserve_string_layout removes
+    only the single framing newline on each side of a value.
     """
     openers = list(re.finditer(opener, block))
     out: list[tuple[str, str]] = []
@@ -244,7 +246,12 @@ def split_marked_parameters(
         segmented = segment_by_next_opener(block, openers, i, closer, valid_names)
         sibling = _next_sibling(block, openers, i, closer, valid_names)
         if segmented is not None:
-            out.append((openers[i].group(1).strip(), segmented[0].strip()))
+            value = segmented[0]
+            if preserve_string_layout:
+                value = value.removeprefix("\n").removesuffix("\n")
+            else:
+                value = value.strip()
+            out.append((openers[i].group(1).strip(), value))
         # Jump to the sibling, not i+1: the openers in between are literal
         # text inside the value just consumed. Advancing one at a time is
         # what turns a value containing "<parameter=x>" into a phantom
