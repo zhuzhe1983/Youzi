@@ -116,7 +116,7 @@ enum PortAllocator {
         // With reuse enabled test both exact addresses independently. A live
         // listener on either one still blocks its own address.
         return probeBind(port: port, address: address, reuse: true) == 0
-            && probeBind(port: port, address: INADDR_ANY, reuse: true) == 0
+            && (address == INADDR_ANY || probeBind(port: port, address: INADDR_ANY, reuse: true) == 0)
     }
 
     /// Bind only. These probes never call listen, connect or pass their file

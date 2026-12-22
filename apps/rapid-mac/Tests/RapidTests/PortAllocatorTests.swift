@@ -12,34 +12,43 @@ import Darwin
 struct PortAllocatorTests {
 
     /// A port of zero lets the kernel choose an unused port.
-    private func listener(port: Int = 0, host: String = "127.0.0.1") -> (fd: Int32, port: Int)? {
-        let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard sock >= 0 else { return nil }
-        var yes: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes,
-                   socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(port).bigEndian
-        addr.sin_addr.s_addr = inet_addr(host)
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        let bindOk = withUnsafePointer(to: &addr) { ptr -> Int32 in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(sock, sockPtr,
-                            socklen_t(MemoryLayout<sockaddr_in>.size))
+    private func listener(
+        port: Int = 0, host: String = "127.0.0.1", reuseAddress: Bool = true
+    ) throws -> (fd: Int32, port: Int) {
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        try #require(getaddrinfo(host, String(port), &hints, &result) == 0)
+        let info = try #require(result)
+        defer { freeaddrinfo(info) }
+        let address = info.pointee
+        let sock = socket(address.ai_family, SOCK_STREAM, IPPROTO_TCP)
+        try #require(sock >= 0)
+        do {
+            var reuse: Int32 = reuseAddress ? 1 : 0
+            let optionSize = socklen_t(MemoryLayout<Int32>.size)
+            try #require(setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, optionSize) == 0)
+            if address.ai_family == AF_INET6 {
+                var only: Int32 = 0
+                try #require(setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &only, optionSize) == 0)
             }
+            try #require(Darwin.bind(sock, address.ai_addr, address.ai_addrlen) == 0)
+            try #require(Darwin.listen(sock, 1) == 0)
+            var length = address.ai_addrlen
+            try #require(getsockname(sock, address.ai_addr, &length) == 0)
+            let port = address.ai_family == AF_INET6
+                ? address.ai_addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_port }
+                : address.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_port }
+            return (sock, Int(UInt16(bigEndian: port)))
+        } catch {
+            close(sock)
+            throw error
         }
-        guard bindOk == 0 else { close(sock); return nil }
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let named = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(sock, $0, &length) }
-        }
-        guard named == 0, Darwin.listen(sock, 1) == 0 else { close(sock); return nil }
-        return (sock, Int(UInt16(bigEndian: addr.sin_port)))
     }
 
     private func pin(port: Int) -> (() -> Void)? {
-        guard let socket = listener(port: port) else { return nil }
+        guard let socket = try? listener(port: port) else { return nil }
         return { close(socket.fd) }
     }
 
@@ -93,11 +102,20 @@ struct PortAllocatorTests {
         #expect(result == nil)
     }
 
+    @Test("Loopback detects IPv4 and dual-stack listeners, with or without reuse",
+          arguments: ["127.0.0.1", "0.0.0.0", "::"], [false, true])
+    func listenerBlocksLoopback(host: String, reuseAddress: Bool) throws {
+        let other = try listener(host: host, reuseAddress: reuseAddress)
+        defer { close(other.fd) }
+        #expect(!PortAllocator.availableForService(other.port))
+        #expect(PortAllocator.recommendation(excluding: [other.port]) != other.port)
+    }
+
     @Test("A wildcard listener blocks a pinned loopback port and automatic allocation skips it")
     func wildcardListenerConflictsWithLoopback() throws {
-        let other = try #require(listener(host: "0.0.0.0"))
+        let other = try listener(host: "0.0.0.0")
         defer { close(other.fd) }
-        let spare = try #require(listener())
+        let spare = try listener()
         close(spare.fd)
         let host = "127.0.0.1"
         #expect(!PortAllocator.canBind(port: other.port, host: host))
@@ -111,7 +129,7 @@ struct PortAllocatorTests {
         let host = "127.0.0.1"
         let port: Int
         do {
-            let server = try #require(listener())
+            let server = try listener()
             defer { close(server.fd) }
             port = server.port
             let client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
@@ -141,7 +159,7 @@ struct PortAllocatorTests {
         let name = "YouziPortEditor.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        let other = try #require(listener(host: "0.0.0.0"))
+        let other = try listener(host: "0.0.0.0")
         defer { close(other.fd) }
         defaults.set(other.port, forKey: ModelServicePreference.portKey)
         var draft = ModelServicePortDraft(defaults: defaults, environment: [:])
@@ -152,7 +170,7 @@ struct PortAllocatorTests {
         }
         #expect(blocked == other.port)
         #expect(suggested != other.port)
-        let newcomer = try #require(listener(port: suggested))
+        let newcomer = try listener(port: suggested)
         defer { close(newcomer.fd) }
         let accepted = draft.save(recommendation: suggested, ownedPort: nil)
         #expect(!accepted)
