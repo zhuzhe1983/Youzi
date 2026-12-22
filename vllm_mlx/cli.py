@@ -328,11 +328,12 @@ def _port_collision_host(host: str, port: int) -> str | None:
 def _nearby_free_port(host: str, port: int) -> int | None:
     """Check a bounded set of alternatives without claiming a new port."""
     tried = {port}
-    for candidate in (
+    candidates: tuple[int, ...] = (
         *range(port + 1, port + 11),
         *range(8000, 8010),
         *range(7659, 7669),
-    ):
+    )
+    for candidate in candidates:
         if not 1024 <= candidate <= 65535 or candidate in tried:
             continue
         tried.add(candidate)
