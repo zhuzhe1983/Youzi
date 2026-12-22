@@ -882,7 +882,7 @@ def parse_json_output(
     Args:
         text: Raw model output text
         response_format: ResponseFormat specification (optional)
-            - If type="json_object", extracts any valid JSON
+            - If type="json_object", requires a JSON object at the root
             - If type="json_schema", extracts and validates against schema
 
     Returns:
@@ -921,8 +921,9 @@ def parse_json_output(
     if parsed is None:
         return text, None, False, "Failed to extract valid JSON from output"
 
-    # json_object - just verify it's valid JSON (already done by extraction)
     if format_type == "json_object":
+        if not isinstance(parsed, dict):
+            return text, parsed, False, "json_object output must be a JSON object"
         return text, parsed, True, None
 
     # json_schema - validate against schema
@@ -979,17 +980,9 @@ def build_json_system_prompt(
 
     if format_type == "json_object":
         return (
-            "⚠️ JSON OUTPUT REQUIRED ⚠️\n\n"
-            "You MUST respond with ONLY valid JSON.\n\n"
-            "RULES:\n"
-            "- Start response with { or [\n"
-            "- NO text before or after JSON\n"
-            "- NO thinking or explanations\n"
-            "- NO markdown code blocks (```)\n"
-            "- ONLY the raw JSON\n"
-            "- If the user asks for a list/array, respond with a JSON array []\n"
-            "- If the user asks for multiple items, include ALL requested items\n"
-            "- Follow the exact structure/keys the user specifies"
+            "Return only a valid JSON object as the final answer, without "
+            "markdown code blocks. Follow the requested keys and include all "
+            "requested items. Put any list inside the object as an array."
         )
 
     if format_type == "json_schema":

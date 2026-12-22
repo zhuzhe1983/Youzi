@@ -5300,6 +5300,17 @@ async def _create_chat_completion_impl(
 
     if response_format and not request.tools:
         json_schema = extract_json_schema_for_guided(response_format)
+        # The local grammar starts at token zero. Leave thinking-enabled
+        # requests on the prompt fallback so reasoning can precede the object.
+        if (
+            getattr(response_format, "type", None) == "json_object"
+            and _effective_enable_thinking(
+                resolved_thinking, cfg.model_path or cfg.model_name
+            )
+            is False
+            and (engine.is_mllm or engine.supports_guided_generation)
+        ):
+            json_schema = {"type": "object"}
         if json_schema:
             # MLLM continuous batching owns its decode loop, so the legacy
             # model-owning ``GuidedGenerator`` cannot be used without routing
