@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class YouziLocalModelTools {
     static let maxHTMLBytes = 256_000
+    static let maxHTMLArgumentBytes = 6 * maxHTMLBytes + 1024
     struct Context: Hashable, Sendable {
         let taskID: UUID
         let projectID: UUID?
@@ -117,7 +118,7 @@ final class YouziLocalModelTools {
         do {
             try Task.checkCancellation()
             guard Self.definitions.contains(where: { $0.function.name == call.function.name }) else { throw Failure.capability_not_supported }
-            let argumentLimit = call.function.name == "youzi_save_html" ? 6 * Self.maxHTMLBytes + 1024 : 128_000
+            let argumentLimit = call.function.name == "youzi_save_html" ? Self.maxHTMLArgumentBytes : 128_000
             guard call.function.arguments.utf8.count <= argumentLimit,
                   let data = call.function.arguments.data(using: .utf8),
                   let args = try JSONSerialization.jsonObject(with: data) as? [String: Any]

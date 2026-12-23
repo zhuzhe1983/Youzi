@@ -491,7 +491,8 @@ struct YouziSimpleTaskView: View {
                     }
                     modelQuickPicker
 
-                    YouziContextUsageRing(messages: chat.messages, alias: assistantAlias)
+                    YouziContextUsageRing(messages: chat.messages, alias: assistantAlias,
+                                          serverContextWindow: chat.sampling?.activeContextWindow)
 
                     YouziComposerIconButton(
                         symbol: chat.isStreaming ? "stop.fill" : "arrow.up",

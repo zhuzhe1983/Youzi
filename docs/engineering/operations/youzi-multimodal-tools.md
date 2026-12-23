@@ -76,6 +76,12 @@ goes through the following steps in Simple and Professional chat.
    **Preview** checks the managed file and digest again. **Open file** uses
    the system application outside the preview sandbox. Opening an arbitrary
    file there can permit network access.
+7. For follow-up requests, omit superseded drafts only for completed single-page
+   turns with matching calls and receipts. Preserve the brief, filename, check
+   results and final answer. When the page exceeds the context budget, replace
+   the source in the request with an explicit omission marker. The transcript
+   and saved file stay intact. The usage indicator estimates this conversation
+   and shows a token count when the model's context limit is unknown.
 
 For an exact source copy, ask for "source only" or "只保存源码，不要运行".
 Turning off **Check pages before saving** (`youzi.html.checkBeforeSaving`)

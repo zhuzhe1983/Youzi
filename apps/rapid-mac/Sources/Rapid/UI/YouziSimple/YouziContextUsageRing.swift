@@ -1,61 +1,67 @@
 import SwiftUI
 
-/// Compact circular ring indicating the current session's context window usage.
-/// Clamped between 0% and 100%, color-coded by token pressure.
+/// Estimate the conversation carried into the next request. The transcript
+/// can contain superseded HTML drafts that no longer need to be sent.
 struct YouziContextUsageRing: View {
-    let messages: [ChatMessage]
-    let alias: String
+    let estimatedTokens: Int
+    let contextWindow: Int?
 
-    private var estimatedTokens: Int {
-        messages.reduce(0) { sum, msg in
-            let contentChars = msg.modelContent.count
-            let toolArgsChars = (msg.toolCalls ?? []).reduce(0) { $0 + $1.function.arguments.count }
-            return sum + max(1, (contentChars + toolArgsChars) / 4)
+    init(messages: [ChatMessage], alias: String, serverContextWindow: Int? = nil) {
+        let window = serverContextWindow.flatMap { $0 > 0 ? $0 : nil }
+            ?? ModelInfoCatalog.contextWindowFallback(forAlias: alias)
+        contextWindow = window
+        let rows = YouziHTMLTurn.completedHistory(messages, contextWindow: window)
+        estimatedTokens = rows.reduce(0) { total, row in
+            let args = (row.toolCalls ?? []).reduce(0) { $0 + $1.function.arguments.count }
+            return total + max(1, (row.modelContent.count + args) / 4)
         }
     }
 
-    private var contextWindow: Int {
-        ModelInfoCatalog.contextWindowFallback(forAlias: alias) ?? 4096
-    }
-
-    private var ratio: Double {
-        guard contextWindow > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(estimatedTokens) / Double(contextWindow)))
-    }
-
-    private var percent: Int {
-        Int(round(ratio * 100))
-    }
-
-    private var ringColor: Color {
-        if ratio >= 0.90 {
-            return RapidTheme.statusError
-        } else if ratio >= 0.70 {
-            return RapidTheme.statusWarning
-        } else {
-            return RapidTheme.brandPrimary
+    private var details: String {
+        let i18n = YouziI18nConfig.shared
+        if let contextWindow {
+            let percent = Int((usage(contextWindow) * 100).rounded())
+            return i18n.text(
+                zh: "对话上下文估计占 \(percent)%（约 \(estimatedTokens) / \(contextWindow) 个词元）",
+                en: "Estimated conversation usage \(percent)% (about \(estimatedTokens) / \(contextWindow) tokens)"
+            )
         }
+        return i18n.text(
+            zh: "对话上下文约 \(estimatedTokens) 个词元，模型未提供上下文上限。",
+            en: "About \(estimatedTokens) conversation tokens. The model did not report a context limit."
+        )
+    }
+
+    private func usage(_ window: Int) -> Double {
+        min(1.0, Double(estimatedTokens) / Double(window))
     }
 
     var body: some View {
         HStack(spacing: RapidTheme.Space.xxs) {
-            ZStack {
-                Circle()
-                    .stroke(RapidTheme.hairlineStrong, lineWidth: 2)
-                    .frame(width: 14, height: 14)
-                Circle()
-                    .trim(from: 0, to: CGFloat(max(0.02, ratio)))
-                    .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 14, height: 14)
+            if let contextWindow {
+                let ratio = usage(contextWindow)
+                ZStack {
+                    Circle()
+                        .stroke(RapidTheme.hairlineStrong, lineWidth: 2)
+                        .frame(width: 14, height: 14)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(max(0.02, ratio)))
+                        .stroke(ratio >= 0.90 ? RapidTheme.statusError :
+                            (ratio >= 0.70 ? RapidTheme.statusWarning : RapidTheme.brandPrimary),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 14, height: 14)
+                }
+                Text("\(Int((ratio * 100).rounded()))%")
+            } else {
+                Text(verbatim: "≈" + estimatedTokens.formatted(.number.notation(.compactName)))
             }
-            Text("\(percent)%")
-                .font(RapidFont.caption)
-                .foregroundStyle(RapidTheme.textSecondary)
         }
-        .help("上下文窗口使用率: \(percent)% (\(estimatedTokens) / \(contextWindow) tokens)")
+        .font(RapidFont.caption)
+        .foregroundStyle(RapidTheme.textSecondary)
+        .help(details)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("上下文使用率 \(percent)%")
+        .accessibilityLabel(details)
         .accessibilityIdentifier("YouziSimple.NewTask.ContextUsage")
     }
 }

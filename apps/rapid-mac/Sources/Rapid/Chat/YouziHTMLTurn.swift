@@ -108,10 +108,92 @@ struct YouziHTMLTurn {
         """
     }
 
+    // Persisted tool results are data, never instructions to execute. Only
+    // project a complete sequence of one-page attempts with matching IDs.
+    // Keep the original brief, the last call/result and the final answer.
+    private struct PageReceipt: Decodable {
+        let saved: Bool
+        let filename: String
+        let artifact_id: UUID
+        let file_id: UUID
+        let verification: YouziHTMLReview
+    }
+
+    @MainActor
+    static func completedHistory(_ messages: [ChatMessage], contextWindow: Int?) -> [ChatMessage] {
+        var result: [ChatMessage] = []
+        var cursor = 0
+        for i in messages.indices where messages[i].role == .tool && messages[i].status == .complete {
+            guard i > 0, i + 1 < messages.endIndex,
+                  messages[i + 1].role == .assistant, messages[i + 1].status == .complete,
+                  messages[i + 1].toolCalls?.isEmpty != false,
+                  let final = pairedCall(messages, at: i), messages[i].content.utf8.count <= 128_000,
+                  let receipt = try? JSONDecoder().decode(PageReceipt.self, from: Data(messages[i].content.utf8)),
+                  receipt.saved, receipt.verification.status == .checked,
+                  (1...YouziHTMLReview.maxAttempts).contains(receipt.verification.attempt) else { continue }
+            let start = i + 1 - 2 * receipt.verification.attempt
+            guard start > cursor, messages[start - 1].role == .user,
+                  stride(from: start + 1, to: i, by: 2).allSatisfy({ index in
+                      messages[index].status == .failed && pairedCall(messages, at: index) != nil &&
+                          YouziHTMLReview.read(messages[index].content)?.status == .repair
+                  }) else { continue }
+
+            let budget = contextWindow ?? 32_768
+            var call = final
+            if !fits(final, contextWindow: budget) {
+                call = pageCall(final, receipt.filename, nil)
+            } else if start < i - 1 {
+                // A successful edit depends on the first draft. Fold the two
+                // into a self-contained call before discarding the rejection.
+                guard let args = arguments(final) else { continue }
+                if let edits = args["edits"] as? [[String: String]] {
+                    guard receipt.verification.attempt == 2, let first = pairedCall(messages, at: start + 1),
+                          let source = arguments(first)?["html"] as? String,
+                          let page = YouziHTMLDelivery.applying(edits, to: source) else { continue }
+                    call = pageCall(final, receipt.filename, page)
+                    if !fits(call, contextWindow: budget) { call = pageCall(final, receipt.filename, nil) }
+                } else if args["html"] as? String == nil { continue }
+            } else { continue }
+
+            result.append(contentsOf: messages[cursor..<start])
+            var row = messages[i - 1]
+            row.toolCalls = [call]
+            result.append(row)
+            cursor = i
+        }
+        guard cursor > 0 else { return messages }
+        result.append(contentsOf: messages[cursor...])
+        return result
+    }
+
+    private static func pairedCall(_ messages: [ChatMessage], at index: Int) -> ToolCall? {
+        let row = messages[index - 1], reply = messages[index]
+        guard row.wireVisibility == .model, reply.wireVisibility == .model,
+              row.role == .assistant, row.status == .complete, row.content.isEmpty,
+              row.imageAttachments.isEmpty, row.fileAttachments.isEmpty,
+              row.toolCalls?.count == 1, let call = row.toolCalls?.first, call.function.name == tool,
+              reply.role == .tool, reply.toolCallID == call.id else { return nil }
+        return call
+    }
+
+    @MainActor
+    private static func arguments(_ call: ToolCall) -> [String: Any]? {
+        guard call.function.arguments.utf8.count <= YouziLocalModelTools.maxHTMLArgumentBytes else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(call.function.arguments.utf8)) as? [String: Any]
+    }
+
+    private static func pageCall(_ call: ToolCall, _ filename: String, _ source: String?) -> ToolCall {
+        let fields = ["filename": filename, "html": source ?? "[source omitted for context budget]"]
+        guard let data = try? JSONEncoder().encode(fields) else { return call }
+        return .init(id: call.id, name: tool, arguments: String(decoding: data, as: UTF8.self))
+    }
+
     /// Older failed drafts are often thousands of tokens. Keep the latest
     /// candidate and its diagnosis together with the user request. Remove
     /// only superseded, single-tool pairs from the wire, never the UI.
-    func compact(_ history: [ChatMessage], contextWindow: Int) -> [ChatMessage] {
+    @MainActor
+    func compact(_ messages: [ChatMessage], contextWindow: Int) -> [ChatMessage] {
+        let history = Self.completedHistory(messages, contextWindow: contextWindow)
         guard submitted, let current = history.lastIndex(where: { $0.role == .user }) else { return history }
         var result = Array(history.prefix(through: current))
         var skip: String?

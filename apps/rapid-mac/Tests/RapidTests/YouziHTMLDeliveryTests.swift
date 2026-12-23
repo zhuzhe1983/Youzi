@@ -177,6 +177,20 @@ struct YouziHTMLDeliveryTests {
         let fixed = await tools.run(normalized)
         #expect(!fixed.isError && inspected == [source, expected])
         #expect(f.saved.values.first?.0.data == Data(expected.utf8))
+        let followup = YouziHTMLTurn().compact([
+            .init(role: .user, content: "Create a page"),
+            .init(role: .assistant, toolCalls: [request]),
+            .init(role: .tool, content: result.content, status: .failed, toolCallID: request.id),
+            .init(role: .assistant, toolCalls: [normalized]),
+            .init(role: .tool, content: fixed.content, toolCallID: normalized.id),
+            .init(role: .assistant, content: "Saved"),
+            .init(role: .user, content: "What function draws the page?")
+        ], contextWindow: 4096)
+        try #require(followup.count == 5)
+        let savedCall = try #require(followup[1].toolCalls?.first)
+        let projected = try JSONDecoder().decode([String: String].self, from: Data(savedCall.function.arguments.utf8))
+        #expect(projected["html"] == expected && savedCall.id == normalized.id)
+        #expect(followup[2].content == fixed.content && inspected.count == 2)
         #expect((await tools.run(repair)).isError && f.saved.count == 1)
         _ = await tools.run(request)
         f.context.turnID = UUID()
@@ -222,6 +236,58 @@ struct YouziHTMLDeliveryTests {
         #expect(compact[1].toolCalls?.first?.id == draft.id)
         #expect(compact[1].toolCalls?.first?.function.arguments.contains("omitted") == true)
         #expect(history[1].toolCalls?.first?.function.arguments == draft.function.arguments)
+    }
+
+    @Test func followupPreservesBriefAndReceiptWithoutRejectedDrafts() async throws {
+        let f = Fixture()
+        var d = f.tools.dependencies
+        d.inspectHTML = { source, _ in
+            source.contains("broken") ? .failed(.syntax) : .init(review: .init(status: .checked))
+        }
+        let tools = YouziLocalModelTools(dependencies: d, preferences: f.preferences)
+        let large = String(repeating: "x", count: 12_000)
+        var rows: [ChatMessage] = [.init(role: .user, content: "Create a trail map")]
+        for source in ["broken1" + large, "broken2", "<p>trail</p>" + large] {
+            let request = try call(source)
+            let reply = await tools.run(request)
+            rows.append(.init(role: .assistant, toolCalls: [request]))
+            rows.append(.init(role: .tool, content: reply.content,
+                              status: reply.isError ? .failed : .complete, toolCallID: request.id))
+        }
+        rows.append(.init(role: .assistant, content: "Saved"))
+        let unknown = YouziContextUsageRing(messages: rows, alias: "unknown-alias")
+        #expect(unknown.contextWindow == nil)
+        #expect(unknown.estimatedTokens > 3000 && unknown.estimatedTokens < 4100)
+        let known = YouziContextUsageRing(messages: rows, alias: "qwen3-4b", serverContextWindow: 4096)
+        #expect(known.contextWindow == 4096 && known.estimatedTokens < 1000)
+        let fallback = YouziContextUsageRing(messages: [], alias: "qwen3-4b", serverContextWindow: 0)
+        #expect(fallback.contextWindow == ModelInfoCatalog.contextWindowFallback(forAlias: "qwen3-4b"))
+
+        rows.append(.init(role: .user, content: "Which file was saved?"))
+        let compact = YouziHTMLTurn().compact(rows, contextWindow: 4096)
+        let wire = ChatViewModel.trimMessagesForContextWindow(compact, contextWindow: 4096)
+        try #require(wire.map(\.role) == [.user, .assistant, .tool, .assistant, .user])
+        #expect(wire.first?.content == "Create a trail map")
+        #expect(wire[1].toolCalls?.first?.function.arguments.contains("omitted") == true)
+        #expect(wire[1].toolCalls?.first?.id == wire[2].toolCallID)
+        #expect(wire[2].content == rows[6].content && wire[2].content.contains("test.html"))
+        #expect(rows[5].toolCalls?.first?.function.arguments.contains(large) == true)
+        let roomy = YouziHTMLTurn().compact(rows, contextWindow: 32_768)
+        #expect(roomy.count == 5 && roomy[1].toolCalls?.first?.function.arguments.contains(large) == true)
+        #expect(f.saved.count == 1)
+
+        // Incomplete, mixed and mismatched turns stay in their original form.
+        var mismatch = rows
+        mismatch[2].toolCallID = "another-call"
+        #expect(YouziHTMLTurn().compact(mismatch, contextWindow: 4096).count == rows.count)
+        var mixed = rows
+        mixed[1].content = "A separate explanation"
+        #expect(YouziHTMLTurn().compact(mixed, contextWindow: 4096).count == rows.count)
+        var privateRow = rows
+        privateRow[1].wireVisibility = .transcriptOnly
+        #expect(YouziHTMLTurn().compact(privateRow, contextWindow: 4096).count == rows.count)
+        let unfinished = Array(rows.prefix(7))
+        #expect(YouziHTMLTurn().compact(unfinished, contextWindow: 4096).count == unfinished.count)
     }
 
     @Test func previewRequiresTheExactCheckedArtifact() throws {
