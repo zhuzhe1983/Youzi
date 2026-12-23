@@ -171,6 +171,15 @@ final class ChatViewModel {
     /// would force every test that constructs a model to either
     /// inject a real URLSession or thread a mock through both layers.
     private var client: ChatStreamClient
+    @ObservationIgnored private var htmlReviewSupportsImages = false
+
+    func reviewHTML(goal: String, source: String, inspection: YouziHTMLInspection) async throws -> YouziHTMLFeedback? {
+        guard isStreaming, let alias = lastTurnAlias, client.remoteEndpoint == nil else { return nil }
+        let vision = htmlReviewSupportsImages && (server?.supportsImageInput(forAlias: alias) ?? true)
+        return try await YouziHTMLReviewer.review(goal: goal, source: source, inspection: inspection,
+            alias: alias, baseURL: client.baseURL, bearer: server?.activeBearer, vision: vision,
+            contextWindow: sampling?.activeContextWindow)
+    }
 
     /// Tool runner. An ``EmptyToolRegistry`` short-circuits the tool-call
     /// request shape (we send no ``tools:`` field and the server emits plain
@@ -2474,6 +2483,7 @@ final class ChatViewModel {
         personalizationContext: String? = nil
     ) async {
         var currentPlaceholder = initialPlaceholder
+        htmlReviewSupportsImages = supportsImageInput
         var usedImageInput = false
         defer {
             // A stream that outlived a conversation switch must not reset
@@ -2495,6 +2505,8 @@ final class ChatViewModel {
         // Expand once, only when this turn actually invokes an advertised local tool.
         var toolExecutionsLeft = 3
         var localToolBudgetActivated = false
+        var htmlTurn = YouziHTMLTurn()
+        var singleHTML = YouziHTMLTurn.isSinglePageRequest(messages.last(where: { $0.role == .user })?.content ?? "")
         let toolExecutor = NativeToolCallExecutor(registry: tools)
         var appGroundingSources: [GroundingSource] = []
         var isFinalSynthesisRound = false
@@ -2529,10 +2541,16 @@ final class ChatViewModel {
             // ``servingAlias`` is the protected startup/default engine and is
             // no longer authoritative once secondary models are resident.
             let wireAlias = alias
-            let definitions = isFinalSynthesisRound ? [] : ChatViewModel.wireDefinitions(
+            let offered = isFinalSynthesisRound ? [] : ChatViewModel.wireDefinitions(
                 forAlias: wireAlias,
                 enabled: enabledDefinitions
             )
+            let definitions = htmlTurn.definitions(offered)
+            let forcedTool = htmlTurn.forcedTool(definitions)
+            if let pending = htmlTurn.pending, forcedTool == nil {
+                failHTML(pending, at: currentPlaceholder, epoch: epoch)
+                return
+            }
             // Ambient anti-confabulation guidance, prepended for the wire body
             // only (never appended to the transcript) so the user's history
             // stays prose-only. Skipped when no tools are advertised and — the
@@ -2552,7 +2570,8 @@ final class ChatViewModel {
                 dateContext: ChatViewModel.currentDateTimeContext(),
                 memoryContext: memoryContext,
                 personalizationContext: personalizationContext,
-                localToolContext: definitions.contains(where: { $0.function.name.hasPrefix("youzi_") }) ? YouziLocalModelTools.skillInstructions : nil,
+                localToolContext: definitions.contains(where: { $0.function.name.hasPrefix("youzi_") })
+                    ? htmlTurn.guidance(default: YouziLocalModelTools.skillInstructions) : nil,
                 global: globalInstruction,
                 conversation: conversationInstruction
             )
@@ -2567,7 +2586,7 @@ final class ChatViewModel {
                 )
                 .contextWindow
             history = ChatViewModel.trimMessagesForContextWindow(
-                history,
+                htmlTurn.compact(history, contextWindow: ctxWindow ?? 32_768),
                 contextWindow: ctxWindow
             )
             // The trim drops the oldest rows to fit and deliberately preserves
@@ -2608,6 +2627,7 @@ final class ChatViewModel {
                     repetitionPenalty: resolved.repetitionPenalty,
                     tools: definitions.isEmpty ? nil : definitions,
                     enableThinking: resolved.enableThinking,
+                    forcedTool: forcedTool,
                     supportsImageInput: supportsImageInput
                 )
             } else {
@@ -2616,6 +2636,7 @@ final class ChatViewModel {
                     messages: history,
                     tools: definitions.isEmpty ? nil : definitions,
                     enableThinking: false,
+                    forcedTool: forcedTool,
                     supportsImageInput: supportsImageInput
                 )
             }
@@ -2631,6 +2652,13 @@ final class ChatViewModel {
             )
             switch outcome {
             case .terminal:
+                // A prose-only response cannot turn a rejected draft into
+                // a successful delivery, even if the model says "done".
+                if let pending = htmlTurn.pending, !Task.isCancelled,
+                   currentMessage(index: currentPlaceholder)?.status == .complete {
+                    failHTML(pending, at: currentPlaceholder, epoch: epoch)
+                    return
+                }
                 // A tools-disabled synthesis round can still emit a raw call.
                 // It is NOT an answer and must not be marked as a delivered
                 // success or receive an appended Sources footer. Never execute
@@ -2722,6 +2750,7 @@ final class ChatViewModel {
                 )
                 return
             case .toolCallsPending(let calls):
+                singleHTML = singleHTML && calls.count == 1 && calls.first?.function.name == YouziHTMLTurn.tool
                 // The user can press Stop in the gap between the stream
                 // returning .toolCallsPending and the loop below dispatching
                 // the first tool. Honour cancellation here, and after each
@@ -2737,6 +2766,13 @@ final class ChatViewModel {
                 // model output rather than looping forever.
                 if isFinalSynthesisRound {
                     failWithToolRoundCap(at: currentPlaceholder, epoch: epoch)
+                    return
+                }
+                if let pending = htmlTurn.pending,
+                   calls.count != 1 || calls.first?.function.name != YouziHTMLTurn.tool {
+                    // A model may ignore tool_choice. Do not run a batch of
+                    // unrelated calls or give it 24 attempts at a correction.
+                    failHTML(pending, at: currentPlaceholder, epoch: epoch)
                     return
                 }
                 // Run each tool sequentially. Parallel execution via TaskGroup
@@ -2769,8 +2805,16 @@ final class ChatViewModel {
                         localToolBudgetActivated = true
                     }
                     toolExecutionsLeft -= 1
+                    if htmlTurn.pending != nil && !results.isEmpty {
+                        results.append(ToolCallResult(toolCallID: call.id, content: "Wait for HTML verification before continuing.",
+                                                      isError: true, failureKind: .toolFailed))
+                        continue
+                    }
                     let r = await toolExecutor.execute(call, advertised: definitions)
                     results.append(r)
+                    if call.function.name == YouziHTMLTurn.tool {
+                        htmlTurn.record(r, for: call, contextWindow: ctxWindow ?? 32_768)
+                    }
                     if call.function.name == "web_search" {
                         appGroundingSources.append(contentsOf: Self.groundingSources(from: r.content))
                     }
@@ -2797,11 +2841,17 @@ final class ChatViewModel {
                         status: (r.isError || failureKind != nil) ? .failed : .complete,
                         errorMessage: failureKind.map { FailureDiagnoser.diagnosis(for: $0).message },
                         failureKind: failureKind,
-                        toolCallID: r.toolCallID
+                        toolCallID: r.toolCallID,
+                        htmlThumbnail: r.isError ? nil : r.htmlInspection?.thumbnail
                     )
                     _ = appendMessage(msg)
                 }
                 // Open the next assistant placeholder and loop.
+                if singleHTML, let review = htmlTurn.saved, results.last?.isError == false {
+                    currentPlaceholder = appendMessage(ChatMessage(role: .assistant,
+                        content: review.deliveryMessage(chinese: YouziI18nConfig.shared.isChinese)))
+                    return
+                }
                 currentPlaceholder = appendMessage(ChatMessage(role: .assistant, status: .streaming))
                 if toolExecutionsLeft == 0 {
                     isFinalSynthesisRound = true
@@ -2817,6 +2867,23 @@ final class ChatViewModel {
         guard var stale = currentMessage(index: index) else { return }
         ChatViewModel.finaliseCancellation(message: &stale)
         updateMessage(at: index, with: stale)
+    }
+
+    private func failHTML(_ review: YouziHTMLReview, at index: Int, epoch: Int) {
+        guard epoch == conversationEpoch, !Task.isCancelled,
+              var message = currentMessage(index: index) else { return }
+        let chinese = YouziI18nConfig.shared.isChinese
+        let detail = review.summary(chinese: chinese)
+        let explanation = chinese ? "HTML 未保存。\(detail)。" : "HTML was not saved. \(detail)"
+        message.status = .failed
+        message.failureKind = .toolFailed
+        message.content = explanation
+        message.reasoning = ""
+        message.toolCalls = nil
+        message.errorMessage = explanation
+        updateMessage(at: index, with: message)
+        lastFailureKind = .toolFailed
+        lastError = explanation
     }
 
     /// Defensive fallback when a model emits a structured call even though

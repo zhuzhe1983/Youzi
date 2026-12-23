@@ -70,17 +70,21 @@ struct ToolCallResult: Equatable, Hashable, Sendable {
     /// Stable UI classification. Raw ``content`` is still passed back to
     /// the model, while the transcript renders this diagnosis instead.
     let failureKind: FailureDiagnosis.Kind?
+    /// Host-only evidence. Never put screenshots in model-facing JSON.
+    let htmlInspection: YouziHTMLInspection?
 
     init(
         toolCallID: String,
         content: String,
         isError: Bool = false,
-        failureKind: FailureDiagnosis.Kind? = nil
+        failureKind: FailureDiagnosis.Kind? = nil,
+        htmlInspection: YouziHTMLInspection? = nil
     ) {
         self.toolCallID = toolCallID
         self.content = content
         self.isError = isError
         self.failureKind = failureKind
+        self.htmlInspection = htmlInspection
     }
 }
 

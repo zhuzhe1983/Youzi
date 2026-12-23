@@ -113,7 +113,8 @@ final class BuiltinToolRegistry: ToolRegistry {
             toolCallID: call.id,
             content: result.content,
             isError: result.isError || failureKind != nil,
-            failureKind: failureKind
+            failureKind: failureKind,
+            htmlInspection: result.htmlInspection
         )
     }
 

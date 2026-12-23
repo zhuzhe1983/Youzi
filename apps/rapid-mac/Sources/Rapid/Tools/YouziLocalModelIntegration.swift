@@ -113,6 +113,10 @@ extension YouziLocalModelTools {
                 guard let server else { throw Failure.model_not_ready }
                 return try await AudioClient().voices(model: speechModelID(entry),
                     port: server.activePort, bearer: server.activeBearer)
+            },
+            htmlRequest: { [weak chat] in chat?.messages.last(where: { $0.role == .user })?.content ?? "" },
+            reviewHTML: { [weak chat] goal, source, inspection in
+                try await chat?.reviewHTML(goal: goal, source: source, inspection: inspection)
             }
         ))
     }

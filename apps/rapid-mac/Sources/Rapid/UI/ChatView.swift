@@ -2146,8 +2146,37 @@ struct ToolCallChip: View {
     @State private var userToggled: Bool = false
     @State private var manualExpanded: Bool = false
 
+    private var htmlReview: YouziHTMLReview? {
+        guard call.function.name == YouziHTMLTurn.tool, let result else { return nil }
+        return YouziHTMLReview.read(result.content)
+    }
+
+    private var title: String {
+        guard call.function.name == YouziHTMLTurn.tool else {
+            return ChatTextSanitizer.sanitizeForDisplay(call.function.name)
+        }
+        let zh = YouziI18nConfig.shared.isChinese
+        guard let result else { return zh ? "正在处理网页…" : "Preparing page…" }
+        guard let review = htmlReview else {
+            return result.status == .failed ? (zh ? "网页未保存" : "Page not saved") : (zh ? "保存网页" : "Save page")
+        }
+        if result.status == .failed {
+            let reason = review.summary(chinese: zh)
+            return zh ? "第 \(review.attempt) 次检查 · \(reason)" : "Check \(review.attempt) · \(reason)"
+        }
+        if review.status == .sourceOnly { return zh ? "已保存源码" : "Saved source" }
+        if review.issue != nil { return zh ? "已保存网页，建议复核" : "Saved page for review" }
+        if review.attempt > 1 {
+            return zh ? "已修改、复测并保存网页" : "Page revised, rechecked and saved"
+        }
+        return zh ? "已检查并保存网页" : "Page checked and saved"
+    }
+
     private var expanded: Bool {
         if userToggled { return manualExpanded }
+        // Avoid laying out thousands of lines of generated source on every
+        // tool round. The status line gives the reason when a draft fails.
+        if call.function.name == YouziHTMLTurn.tool { return false }
         guard let result else { return true }
         return result.status == .failed
     }
@@ -2221,6 +2250,8 @@ struct ToolCallChip: View {
 
     private var statusIcon: String {
         guard result != nil else { return "ellipsis.circle" }
+        if htmlReview?.issue != nil { return "exclamationmark.triangle.fill" }
+        if htmlReview?.status == .sourceOnly { return "doc.text" }
         guard let failureDiagnosis else { return "checkmark.circle.fill" }
         if failureDiagnosis.severity == .notice { return "hand.raised" }
         if failureDiagnosis.kind == .browsePageTooLarge { return "exclamationmark.triangle.fill" }
@@ -2229,6 +2260,8 @@ struct ToolCallChip: View {
 
     private var statusColor: Color {
         guard result != nil else { return .secondary }
+        if htmlReview?.issue != nil { return .orange }
+        if htmlReview?.status == .sourceOnly { return .secondary }
         guard let failureDiagnosis else { return .green }
         if failureDiagnosis.severity == .notice { return .secondary }
         if failureDiagnosis.kind == .browsePageTooLarge { return .orange }
@@ -2255,7 +2288,7 @@ struct ToolCallChip: View {
                     Image(systemName: "wrench.and.screwdriver.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(RapidTheme.brand)
-                    Text(ChatTextSanitizer.sanitizeForDisplay(call.function.name))
+                    Text(title)
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                     Spacer(minLength: 0)
                     Image(systemName: statusIcon)
@@ -2270,7 +2303,7 @@ struct ToolCallChip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Tool call \(call.function.name)")
+            .accessibilityLabel(call.function.name == YouziHTMLTurn.tool ? title : "Tool call \(call.function.name)")
             .accessibilityIdentifier("ToolCallChip.Toggle.\(call.id)")
 
             if expanded {

@@ -461,6 +461,9 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
     /// Set on ``role == .tool`` messages — the ``ToolCall.id`` the
     /// content is responding to. Required by the OpenAI spec.
     var toolCallID: String?
+    /// A small, local-only rendering of this tool result. Unlike user image
+    /// attachments, it cannot be inherited or sent by a later chat request.
+    var htmlThumbnail: Data?
     /// v0.4.12: streaming-time + token-throughput stats. Populated
     /// at end-of-stream for assistant messages so the UI can show
     /// a small caption ("~84 tok/s · 2.4 s"). ``nil`` for all
@@ -595,6 +598,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
         failureKind: FailureDiagnosis.Kind? = nil,
         toolCalls: [ToolCall]? = nil,
         toolCallID: String? = nil,
+        htmlThumbnail: Data? = nil,
         stats: MessageStats? = nil,
         reasoningTruncated: Bool = false,
         contentTruncated: Bool = false,
@@ -616,6 +620,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
         self.failureKind = failureKind
         self.toolCalls = toolCalls
         self.toolCallID = toolCallID
+        self.htmlThumbnail = htmlThumbnail
         self.stats = stats
         self.reasoningTruncated = reasoningTruncated
         self.contentTruncated = contentTruncated
@@ -635,7 +640,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, role, content, imageAttachments, imageDeliveryStatus
         case fileAttachments, reasoning, status
-        case errorMessage, failureKind, toolCalls, toolCallID
+        case errorMessage, failureKind, toolCalls, toolCallID, htmlThumbnail
         case stats, reasoningTruncated, contentTruncated
         case toolNotCalledFlagged
         case toolCallArtifactSuppressed
@@ -679,6 +684,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
         try c.encodeIfPresent(failureKind, forKey: .failureKindV2)
         try c.encodeIfPresent(toolCalls, forKey: .toolCalls)
         try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
+        try c.encodeIfPresent(htmlThumbnail, forKey: .htmlThumbnail)
         try c.encodeIfPresent(stats, forKey: .stats)
         try c.encode(reasoningTruncated, forKey: .reasoningTruncated)
         try c.encode(contentTruncated, forKey: .contentTruncated)
@@ -719,6 +725,7 @@ struct ChatMessage: Identifiable, Codable, Equatable, Hashable {
         self.failureKind = modernRaw.flatMap(FailureDiagnosis.Kind.init(rawValue:)) ?? legacyKind
         self.toolCalls = try c.decodeIfPresent([ToolCall].self, forKey: .toolCalls)
         self.toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
+        self.htmlThumbnail = try? c.decodeIfPresent(Data.self, forKey: .htmlThumbnail)
         self.stats = try c.decodeIfPresent(MessageStats.self, forKey: .stats)
         self.reasoningTruncated = try c.decodeIfPresent(Bool.self, forKey: .reasoningTruncated) ?? false
         // Cycle-13 (2026-06-20) F-5: same back-compat shim as

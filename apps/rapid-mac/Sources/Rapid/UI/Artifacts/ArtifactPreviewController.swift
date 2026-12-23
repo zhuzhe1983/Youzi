@@ -37,6 +37,7 @@ final class ArtifactPreviewController: NSObject {
     @ObservationIgnored private(set) var webViewsCreated = 0
 
     @ObservationIgnored private let source: String
+    @ObservationIgnored private let checking: Bool
     @ObservationIgnored private let isolationScript: (ArtifactSandbox.Isolation) -> String
     @ObservationIgnored private var isolation: ArtifactSandbox.Isolation?
     @ObservationIgnored private let loadTimeout: Duration
@@ -49,12 +50,14 @@ final class ArtifactPreviewController: NSObject {
 
     init(
         source: String,
+        checking: Bool = false,
         isolationScript: @escaping (ArtifactSandbox.Isolation) -> String = { $0.script },
         loadTimeout: Duration = .seconds(10),
         pingInterval: Duration = .seconds(5),
         pingTimeout: Duration = .seconds(10)
     ) {
         self.source = source
+        self.checking = checking
         self.isolationScript = isolationScript
         self.loadTimeout = loadTimeout
         self.pingInterval = pingInterval
@@ -101,7 +104,7 @@ final class ArtifactPreviewController: NSObject {
         let isolation = ArtifactSandbox.Isolation()
         self.isolation = isolation
         let configuration = ArtifactSandbox.makeConfiguration(
-            source: source, ruleList: ruleList, isolationScript: isolationScript(isolation)
+            source: source, ruleList: ruleList, isolationScript: isolationScript(isolation), checking: checking
         )
         let view = WKWebView(frame: hostView.bounds, configuration: configuration)
         view.autoresizingMask = [.width, .height]
@@ -179,6 +182,8 @@ final class ArtifactPreviewController: NSObject {
                 guard !Task.isCancelled, let view = self.webView, self.state == .ready
                 else { return }
                 if await self.answers(view) == false {
+                    // A reload may have replaced this page during the ping.
+                    guard !Task.isCancelled, self.webView === view else { return }
                     self.fail(.unresponsive)
                     return
                 }

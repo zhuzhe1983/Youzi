@@ -79,6 +79,13 @@ time of writing. Run that command for the exact revisions in your build.
   https://github.com/mgriebling/SwiftMath
   LaTeX rendering for math/STEM model responses.
 
+* **three** — Three.js authors — MIT License
+  The unmodified classic browser build from `three@0.128.0` lives in
+  `Vendor/three` with its SHA-256 digest and upstream MIT notice. The app
+  includes the notice in both the bundle and offline HTML documents that
+  use this build. No CDN download runs at preview or delivery time.
+  https://github.com/mrdoob/three.js/tree/r128
+
 * **mermaid** — Mermaid contributors — MIT License
   Vendored at 11.17.0 under `Vendor/mermaid`, pinned by
   `Vendor/mermaid/mermaid.min.js.sha256`. The complete upstream MIT text is

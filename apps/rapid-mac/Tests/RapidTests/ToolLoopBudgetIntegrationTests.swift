@@ -120,6 +120,70 @@ struct ToolLoopBudgetIntegrationTests {
         #expect(toolRows.count == 5)
         #expect(toolRows.filter { $0.content.contains("budget exhausted") }.count == 2)
     }
+
+    @Test("A rejected HTML draft forces a repair, saves once and keeps previews local")
+    func htmlRepair() async throws {
+        let (model, fixture) = await runHTML(["broken", "fixed"])
+        #expect(ToolLoopBudgetProtocol.requestBodies.count == 3)
+        #expect(fixture.saved.values.map { $0.0.data } == [Data("fixed".utf8)])
+        let rows = model.messages.filter { $0.role == .tool }
+        #expect(rows.map(\.status) == [.failed, .complete])
+        #expect(rows.last?.htmlThumbnail == Data([1,2,3]))
+        let second = try #require(JSONSerialization.jsonObject(with: ToolLoopBudgetProtocol.requestBodies[1]) as? [String: Any])
+        let tools = try #require(second["tools"] as? [[String: Any]])
+        #expect(tools.count == 1)
+        let choice = try #require(second["tool_choice"] as? [String: Any])
+        #expect((choice["function"] as? [String: String])?["name"] == "youzi_save_html")
+        let final = String(decoding: try #require(ToolLoopBudgetProtocol.requestBodies.last), as: UTF8.self)
+        // A successful patch needs its base and replacement for the
+        // requested explanation. The local JPEG must never be sent.
+        #expect(final.contains("old_text") && !final.contains("AQID") && final.contains("fixed"))
+        #expect(model.messages.last?.status == .complete)
+    }
+
+    @Test("HTML cannot finish with unsupported success prose or run past its repair allowance")
+    func htmlFailure() async {
+        for drafts in [["broken"], ["a", "b", "c", "fixed"]] {
+            let (model, fixture) = await runHTML(drafts)
+            #expect(fixture.saved.isEmpty)
+            #expect(model.messages.last?.status == .failed)
+            #expect(model.messages.last?.content.contains("HTML") == true)
+            #expect(model.messages.last?.content.contains("Here is the answer") == false)
+            #expect(ToolLoopBudgetProtocol.requestBodies.count == (drafts.count == 1 ? 2 : 3))
+        }
+    }
+
+    @Test("A direct HTML delivery reports only native evidence and needs no extra model round")
+    func htmlDelivery() async throws {
+        let goal = "给我写个鹈鹕蹬自行车的 three.js html 文件"
+        let (model, fixture) = await runHTML(["broken", "fixed"], goal: goal)
+        #expect(ToolLoopBudgetProtocol.requestBodies.count == 2)
+        #expect(fixture.saved.count == 1)
+        let review = try #require(model.messages.last(where: { $0.role == .tool }).flatMap { YouziHTMLReview.read($0.content) })
+        #expect(model.messages.last?.content == review.deliveryMessage(chinese: YouziI18nConfig.shared.isChinese))
+        #expect(model.messages.last?.status == .complete)
+        #expect(!YouziHTMLTurn.isSinglePageRequest("写网页并介绍用法"))
+        #expect(!YouziHTMLTurn.isSinglePageRequest("How does the HTML interpreter work?"))
+    }
+
+    private func runHTML(_ drafts: [String], goal: String = "Create an HTML file and explain it") async -> (ChatViewModel, YouziLocalModelToolsTests.Fixture) {
+        ToolLoopBudgetProtocol.reset()
+        ToolLoopBudgetProtocol.htmlDrafts = drafts
+        let fixture = YouziLocalModelToolsTests.Fixture()
+        var dependencies = fixture.tools.dependencies
+        dependencies.inspectHTML = { source, _ in
+            source == "fixed" ? .init(review: .init(status: .checked), thumbnail: Data([1,2,3])) : .failed(.syntax)
+        }
+        let tools = BuiltinToolRegistry()
+        tools.localModels = YouziLocalModelTools(dependencies: dependencies, preferences: fixture.preferences)
+        let model = ChatViewModel(
+            client: ChatStreamClient(baseURL: URL(string: "fake://tool-loop")!, session: ToolLoopBudgetProtocol.session()),
+            tools: tools, toolDefaults: fixture.preferences, persistsConversations: false
+        )
+        model.send(goal, alias: "test-model")
+        await model._testingWaitForCurrentTurn()
+        return (model, fixture)
+    }
 }
 
 @MainActor
@@ -149,8 +213,10 @@ private final class ToolLoopBudgetProtocol: URLProtocol, @unchecked Sendable {
 
     nonisolated(unsafe) static var rawFinal = false
     nonisolated(unsafe) static var localLoop = false
+    nonisolated(unsafe) static var htmlDrafts: [String] = []
 
     static func reset(batched: Bool = false, rawFinal: Bool = false, localLoop: Bool = false) {
+        htmlDrafts = []
         Self.localLoop = localLoop
         Self.rawFinal = rawFinal
         requestBodies = []
@@ -179,7 +245,18 @@ private final class ToolLoopBudgetProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
 
         let stream: String
-        if Self.sendsBatchedCalls, requestNumber == 1 {
+        if requestNumber <= Self.htmlDrafts.count {
+            let source = Self.htmlDrafts[requestNumber - 1]
+            let arguments = requestNumber == 2
+                ? #"{\"edits\":[{\"old_text\":\"\#(Self.htmlDrafts[0])\",\"new_text\":\"\#(source)\"}]}"#
+                : #"{\"filename\":\"page.html\",\"html\":\"\#(source)\"}"#
+            stream = """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_\(requestNumber)","type":"function","function":{"name":"youzi_save_html","arguments":"\(arguments)"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+
+            """
+        } else if Self.sendsBatchedCalls, requestNumber == 1 {
             let toolName = Self.localLoop ? "youzi_models" : "lookup"
             let calls = (1...(Self.localLoop ? 26 : 5)).map { index in
                 "{\"index\":\(index - 1),\"id\":\"call_\(index)\",\"type\":\"function\",\"function\":{\"name\":\"\(toolName)\",\"arguments\":\"{}\"}}"
@@ -190,7 +267,7 @@ private final class ToolLoopBudgetProtocol: URLProtocol, @unchecked Sendable {
             data: [DONE]
 
             """
-        } else if !Self.sendsBatchedCalls, requestNumber <= 3 {
+        } else if Self.htmlDrafts.isEmpty, !Self.sendsBatchedCalls, requestNumber <= 3 {
             stream = """
             data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_\(requestNumber)","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
 

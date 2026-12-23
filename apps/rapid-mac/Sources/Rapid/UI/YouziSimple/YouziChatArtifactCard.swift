@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Reconstruct previews from persisted tool receipts, not assistant prose or
-/// filesystem paths supplied by the model. No new chat persistence schema.
+/// filesystem paths supplied by the model. HTML thumbnails are local only.
 enum YouziChatArtifactReceipt {
     private struct Receipt: Decodable {
         let artifact_id: UUID
@@ -68,6 +68,7 @@ struct YouziChatMediaPresentation: ViewModifier {
             get: { playback.failed }, set: { playback.failed = $0 }
         )) {
             Button(i18n.text(zh: "好", en: "OK"), role: .cancel) {}
+                .accessibilityIdentifier("YouziChatArtifact.DismissPreviewError")
         } message: {
             Text(i18n.text(zh: "文件可能已删除、移动或无法读取。请在「我的文件」中检查。",
                            en: "The file may have been deleted, moved or become unreadable. Check My Files."))
@@ -85,6 +86,7 @@ struct YouziChatArtifactCard: View {
     let conversationID: UUID?
     @Environment(YouziProductModel.self) private var product: YouziProductModel?
     @Environment(YouziArtifactPlayback.self) private var playback: YouziArtifactPlayback?
+    @State private var htmlPreview: YouziHTMLPreview?
     @Environment(YouziI18nConfig.self) private var language: YouziI18nConfig?
     private var i18n: YouziI18nConfig { language ?? .shared }
 
@@ -100,7 +102,18 @@ struct YouziChatArtifactCard: View {
         let file = product.file(for: artifact)
         let available = artifact.state == .active && (file?.availability == .available || file?.availability == .staleBookmark)
         let playing = playback.audioID == artifact.id && playback.isPlaying
+        let review = call.function.name == YouziHTMLTurn.tool ? result.flatMap { YouziHTMLReview.read($0.content) } : nil
         return VStack(alignment: .leading, spacing: 10) {
+            if available, let review, review.status == .checked, let bytes = result?.htmlThumbnail,
+               bytes.count <= 128_000, let image = NSImage(data: bytes) {
+                Button { previewHTML(artifact, review, product, playback) } label: {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(i18n.text(zh: "预览网页", en: "Preview page"))
+                .accessibilityIdentifier("YouziChatArtifact.HTMLThumbnail.\(artifact.id)")
+            }
             if artifact.kind == .image || artifact.kind == .video {
                 Button { open(artifact, product: product, playback: playback) } label: {
                     YouziArtifactThumbnail(artifact: artifact, revision: file?.updatedAt ?? artifact.updatedAt,
@@ -136,8 +149,18 @@ struct YouziChatArtifactCard: View {
                 Spacer(minLength: 0)
                 if artifact.kind == .audio, playback.audioID == artifact.id {
                     Button { playback.stop() } label: { Image(systemName: "stop.fill") }
+                        .accessibilityIdentifier("YouziChatArtifact.Stop.\(artifact.id)")
                         .buttonStyle(.plain).help(i18n.text(zh: "停止播放", en: "Stop playback"))
                 }
+            }
+            if let review, available {
+                Label(review.summary(chinese: i18n.isChinese),
+                      systemImage: review.issue != nil ? "exclamationmark.triangle" :
+                        review.status == .checked ? "checkmark.circle" : "doc.text")
+                    .font(RapidFont.caption)
+                    .foregroundStyle(review.issue != nil ? Color.orange : RapidTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("YouziChatArtifact.HTMLChecks.\(artifact.id)")
             }
             HStack {
                 if let bytes = file?.byteCount {
@@ -145,16 +168,24 @@ struct YouziChatArtifactCard: View {
                         .font(RapidFont.caption).foregroundStyle(RapidTheme.textSecondary)
                 }
                 Spacer()
+                if let review, review.status == .checked {
+                    Button(i18n.text(zh: "交互预览", en: "Preview")) {
+                        previewHTML(artifact, review, product, playback)
+                    }.disabled(!available)
+                        .accessibilityIdentifier("YouziChatArtifact.PreviewHTML.\(artifact.id)")
+                }
                 if artifact.kind != .image && artifact.kind != .audio && artifact.kind != .video {
                     Button(i18n.text(zh: "打开文件", en: "Open file")) {
                         open(artifact, product: product, playback: playback)
                     }.disabled(!available)
+                        .accessibilityIdentifier("YouziChatArtifact.Open.\(artifact.id)")
                 }
                 Button(i18n.text(zh: "在 Finder 中显示", en: "Show in Finder")) {
                     do {
                         try product.withFileURL(id: artifact.fileID) { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
                     } catch { playback.failed = true }
                 }.disabled(!available)
+                    .accessibilityIdentifier("YouziChatArtifact.Reveal.\(artifact.id)")
             }
             .font(RapidFont.caption).buttonStyle(.borderless)
         }
@@ -164,6 +195,14 @@ struct YouziChatArtifactCard: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(RapidTheme.hairline, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("YouziChatArtifact.Card.\(artifact.id)")
+        .sheet(item: $htmlPreview) { YouziHTMLPreviewSheet(preview: $0) }
+        .onChange(of: conversationID) { _, _ in htmlPreview = nil }
+    }
+
+    private func previewHTML(_ artifact: YouziArtifact, _ review: YouziHTMLReview,
+                             _ product: YouziProductModel, _ playback: YouziArtifactPlayback) {
+        do { htmlPreview = try .load(artifact, review: review, product: product) }
+        catch { playback.failed = true }
     }
 
     private func open(_ artifact: YouziArtifact, product: YouziProductModel, playback: YouziArtifactPlayback) {

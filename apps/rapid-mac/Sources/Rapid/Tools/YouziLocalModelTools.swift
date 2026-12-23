@@ -42,6 +42,11 @@ final class YouziLocalModelTools {
         }
         var videoResult: (@MainActor (YouziLocalVideoTool.Input, ModelEntry) async throws -> YouziLocalVideoTool.Output)? = nil
         var voices: @MainActor (ModelEntry) async throws -> [String] = { _ in [] }
+        var htmlRequest: @MainActor () -> String = { "" }
+        var inspectHTML: @MainActor (String, YouziHTMLIntent) async throws -> YouziHTMLInspection = {
+            try await YouziHTMLBrowser.inspect($0, intent: $1)
+        }
+        var reviewHTML: @MainActor (String, String, YouziHTMLInspection) async throws -> YouziHTMLFeedback? = { _, _, _ in nil }
     }
     enum Failure: String, Error {
         case catalog_unavailable, invalid_arguments, model_not_downloaded, model_not_ready
@@ -58,6 +63,7 @@ final class YouziLocalModelTools {
     private var executing = false
     private var deniedContext: Context?
     private var deniedModels: Set<String> = []
+    private let htmlDelivery = YouziHTMLDelivery()
 
     init(dependencies: Dependencies, approval: YouziModelApprovalStore = YouziModelApprovalStore(), preferences: UserDefaults = .standard) {
         self.dependencies = dependencies
@@ -67,7 +73,8 @@ final class YouziLocalModelTools {
 
     static let skillInstructions = """
     [YOUZI MULTIMODAL SKILL]
-    For user-requested HTML pages, games or saving HTML source, use youzi_save_html when it is advertised. Pass the complete HTML, including its inline CSS/JavaScript, directly; saving HTML needs no model discovery, media model or startup approval. It saves a real file in this task's My Files without executing it. Do not substitute the fixed storybook template for a runnable page or game. Only claim that a file was saved after a successful saved=true tool receipt; youzi_models is discovery, never a file-saving operation. If the save tool is disabled or fails, explain that accurately without claiming success.
+    For HTML pages, games and animations, use youzi_save_html directly when offered. First identify what must be visible and what should move or respond. Show the full subject prominently in the first viewport. Derive linked motion from shared joints and actual contact points. Wire the controls. Use inline CSS/JS. For Three.js use exactly <script src="three.min.js"></script> (bundled THREE r128, no modules or CDN). Frame a featured 3D subject from the side at eye level, filling about two thirds of the viewport height unless the brief asks otherwise. No youzi_models call, approval or storybook template is needed.
+    Check each receipt. On verification.status=repair, fix the cause and resubmit the complete corrected HTML, keeping the requested features. Only report a file after saved=true. Describe only checks supported by the receipt, disclose any missing verification, and explain how to try the result. Frame changes alone do not prove correct motion. Never claim a source_only file was tested.
     For user-requested illustrated stories, narrated books, or other image/audio/video deliverables, use the youzi_* tools; do not pretend that text prompts or invented file paths are generated media.
     1. Query youzi_models to discover actual downloaded models, capabilities and ready states. When the user has not specified a model, OMIT model in generation calls: the app uses the single preferred model for that workflow. automatic_for marks local startup loading; preferred_for marks the workflow default (default_for is a compatibility alias). Never substitute a different model for an explicit request, or treat a catalog recommendation as approval to change the preference.
     Configured remote models are returned with source=remote. They need no local loading; calls go only to the saved provider. Remote image parameters are provider-specific: omit local steps/guidance/negative_prompt/seed controls. Never claim remote models are loaded in local memory.
@@ -80,7 +87,7 @@ final class YouziLocalModelTools {
     """
 
     static let definitions: [ToolDefinition] = [
-        define("youzi_save_html", "Save the supplied HTML source as a real .html file in the current task's My Files. Preserves inline CSS and JavaScript for pages and games. Does not execute code, open a browser, fetch URLs, load models or write arbitrary paths. Call directly for HTML saving; no youzi_models call needed. Only report success from the returned saved=true receipt. Maximum HTML size: 256000 UTF-8 bytes.", ["filename": string("Plain filename ending in .html, for example 2048.html; no paths, leading dot or control characters"), "html": string("Complete HTML source, with inline CSS/JavaScript as needed. No Markdown code fences.")], ["filename", "html"]),
+        define("youzi_save_html", "Check a complete HTML page in isolated offline WebKit, then save it to this task's My Files. For Three.js use <script src=\"three.min.js\"></script> (offline THREE r128). Fix reported failures and resubmit. Source-only requests are saved unchanged without running. No model discovery. Only saved=true means a file exists. Maximum 256000 UTF-8 input bytes.", ["filename": string("Plain filename ending in .html, for example 2048.html; no paths, leading dot or control characters"), "html": string("Complete HTML source, with inline CSS/JavaScript as needed. No Markdown code fences.")], ["filename", "html"]),
         define("youzi_models", "List Youzi's local model catalog with downloaded/ready states and supported tool operations. Call before local media generation. No downloads, startup or settings changes.", [:], []),
         define("youzi_load_model", "Request human confirmation to start a downloaded image, speech or video model alongside chat. Never claim approval yourself. If denied do not retry. Does not download, restart chat or enable autostart.", ["model": string("Exact alias from youzi_models"), "reason": string("Short explanation of why this user's task needs the model")], ["model", "reason"]),
         define("youzi_generate_image", "Generate ONE illustration with the configured model; request startup approval if stopped. Saves an artifact to this task and returns artifact_id and actual generation parameters when reported by the runtime. Omit model to use the preferred image model. Optional parameters override this call only; omit them for configured size and model defaults.", ["model": string("Optional exact image alias; omit to use the preferred model"), "prompt": string("Detailed illustration prompt"), "size": string("Optional requested WIDTHxHEIGHT. For local models the tool adjusts each side to the nearest supported value (256..2048, multiples of 16) and reports requested/effective sizes. Tell the user whenever the size changes."), "seed": number("integer", 0, 2147483647, "Optional fixed seed; omit for random"), "steps": number("integer", 1, 50, "Optional denoising steps; omit for model default (Qwen-Image 2.1: 40). Some models require fixed steps."), "guidance": number("number", 0, 20, "Optional model-specific guidance. Qwen-Image 2.1: omit for 1.0, or use >1 with negative_prompt for CFG."), "negative_prompt": string("Optional exclusions, up to 4000 characters. Qwen-Image 2.1 requires guidance >1; some models do not support this.")], ["prompt"]),
@@ -139,6 +146,10 @@ final class YouziLocalModelTools {
             }
             guard let context = dependencies.context() else { throw Failure.task_unavailable }
             if call.function.name == "youzi_save_html" {
+                if args["edits"] != nil {
+                    return try await htmlDelivery.repair(args, id: call.id, context: context,
+                        dependencies: dependencies, preferences: preferences)
+                }
                 try validateKeys(args, allowed: ["filename", "html"])
                 let filename = try text(args, "filename", max: 120)
                 guard filename == filename.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -151,9 +162,8 @@ final class YouziLocalModelTools {
                       !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       !html.contains("\0") else { throw Failure.invalid_arguments }
                 guard html.utf8.count <= Self.maxHTMLBytes else { throw Failure.output_too_large }
-                try Task.checkCancellation()
-                let saved = try dependencies.save(Data(html.utf8), filename, "public.html", .document, context)
-                return savedResult(saved, id: call.id)
+                return try await htmlDelivery.submit(html, filename: filename, id: call.id, context: context,
+                    dependencies: dependencies, preferences: preferences)
             }
             if deniedContext != context { deniedContext = context; deniedModels.removeAll() }
             if call.function.name == "youzi_create_storybook" {
@@ -417,6 +427,9 @@ final class YouziLocalModelTools {
 
     /// Only allowlisted codes become UI copy; raw server messages/paths/keys never do.
     static func failureMessage(content: String, chinese: Bool) -> String? {
+        if let review = YouziHTMLReview.read(content), review.issue != nil {
+            return review.summary(chinese: chinese)
+        }
         guard content.utf8.count <= 128_000,
               let object = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any],
               let code = object["error"] as? String else { return nil }

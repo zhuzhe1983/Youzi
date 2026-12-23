@@ -47,7 +47,8 @@ struct ArtifactSandboxPolicyTests {
         ("rapid-artifact://local/artifact.html", true, true, false),
         ("rapid-artifact://local/artifact.html", false, false, false),
         ("rapid-artifact://local/other.html", true, false, false),
-        ("rapid-artifact://evil/artifact.html", true, false, true),
+        ("rapid-artifact://evil/artifact.html", true, false, false),
+        ("rapid-artifact://local/artifact.html?another", true, false, false),
         ("http://127.0.0.1:8080/nav", true, false, false),
         ("https://example.com", true, false, false),
         ("file:///etc/passwd", true, false, false),
@@ -151,7 +152,7 @@ private final class ArtifactHarness {
         window.orderOut(nil)
     }
 
-    deinit { MainActor.assumeIsolated { window.close() } }
+    deinit { MainActor.assumeIsolated { controller.teardown(); window.close() } }
 
     /// Wait for a state; false if it never arrives.
     func wait(
@@ -194,9 +195,15 @@ private final class UnguardedHarness {
 
     deinit { MainActor.assumeIsolated { window.close() } }
 
-    func load(_ html: String) async {
+    func load(_ html: String, observing probe: LocalRequestProbe) async {
         webView.loadHTMLString(html, baseURL: nil)
-        try? await Task.sleep(for: .milliseconds(1_500))
+        // On a cold WebKit launch the first connection may take longer
+        // than the observation interval used for an already loaded page.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while probe.requestCount == 0, .now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        withExtendedLifetime(webView) {}
     }
 }
 
@@ -397,28 +404,33 @@ struct ArtifactSandboxWebKitTests {
         defer { probe.stop() }
         #expect(probe.requestCount == 0)
         let unguarded = UnguardedHarness()
-        await unguarded.load(page("<img src='http://127.0.0.1:\(probe.port)/control'>"))
+        await unguarded.load(page("<img src='http://127.0.0.1:\(probe.port)/control'>"), observing: probe)
         #expect(probe.requestCount >= 1, "the probe cannot see a web view's connections; every denial here is vacuous")
     }
 
-    @Test("Network vectors reach nothing from the sandbox", arguments: ArtifactNetworkVector.all)
+    @Test("Network vectors reach nothing from the sandbox", .serialized, arguments: ArtifactNetworkVector.all)
     func vectorsAreDenied(_ vector: ArtifactNetworkVector) async throws {
         let probe = try #require(LocalRequestProbe())
         defer { probe.stop() }
-        let target = "http://127.0.0.1:\(probe.port)/leak"
-        let html = page(vector.body(target: target, port: probe.port))
+        func payload(_ port: UInt16) -> String {
+            page(vector.body(target: "http://127.0.0.1:\(port)/leak", port: port))
+        }
 
         if vector.baselineReachesProbe {
+            // Use a different listener for the positive control. A late
+            // retry from the unguarded page must never look like a leak.
+            let control = try #require(LocalRequestProbe())
+            defer { control.stop() }
+            try #require(control.port != probe.port)
             let unguarded = UnguardedHarness()
-            await unguarded.load(html)
-            #expect(probe.requestCount >= 1, "\(vector.name): the unguarded page never connected, so the denial below proves nothing")
+            await unguarded.load(payload(control.port), observing: control)
+            try #require(control.requestCount >= 1, "\(vector.name): the unguarded page never connected, so the denial below proves nothing")
         }
-        let baseline = probe.requestCount
 
-        let harness = ArtifactHarness(source: html)
+        let harness = ArtifactHarness(source: payload(probe.port))
         #expect(await harness.loadAndWaitUntilReady(), "the page never ran, so the denial would be vacuous")
         try await Task.sleep(for: .milliseconds(1_500))
-        #expect(probe.requestCount == baseline, "\(vector.name): the sandbox let a request through")
+        #expect(probe.requestCount == 0, "\(vector.name): the sandbox let a request through")
         withExtendedLifetime(harness) {}
     }
 
@@ -460,10 +472,13 @@ struct ArtifactSandboxWebKitTests {
     @Test("A page that stops answering after it loads is torn down")
     func livenessWatchdog() async throws {
         let harness = ArtifactHarness(
-            source: page("<script>window.onload = function () { setTimeout(function () { while (true) {} }, 100); };</script>"),
-            loadTimeout: .milliseconds(300), pingInterval: .milliseconds(300), pingTimeout: .milliseconds(800)
+            source: page("<p>Ready</p>"), loadTimeout: .seconds(6),
+            pingInterval: .milliseconds(300), pingTimeout: .milliseconds(800)
         )
-        harness.controller.start()
+        // A 300 ms cold start deadline races the WebKit process launch
+        // during parallel runs. Hang only after isolation has been confirmed.
+        try #require(await harness.loadAndWaitUntilReady())
+        _ = try await harness.evaluate("setTimeout(function () { while (true) {} }, 0); true")
         let failed = await harness.wait(until: { $0 == .failed(.unresponsive) }, seconds: 15)
         #expect(failed, "state: \(harness.controller.state)")
         #expect(harness.controller.webView == nil)

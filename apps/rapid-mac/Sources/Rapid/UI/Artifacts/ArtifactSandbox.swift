@@ -26,8 +26,8 @@ import WebKit
 ///    closed.
 ///
 /// There is deliberately no `WKScriptMessageHandler`: the page has no way to
-/// call into the app. The one user script only locks globals and records
-/// that it did.
+/// call into the app. Youzi adds diagnostics in a separate content world for
+/// automated checks only. The interactive viewer keeps the upstream setup.
 enum ArtifactSandbox {
 
     /// A scheme of our own: not `file:`, which can expose the disk, and not
@@ -138,7 +138,8 @@ enum ArtifactSandbox {
     /// A fresh configuration. Built per load, never reused.
     @MainActor
     static func makeConfiguration(
-        source: String, ruleList: WKContentRuleList, isolationScript: String
+        source: String, ruleList: WKContentRuleList, isolationScript: String,
+        checking: Bool = false
     ) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -152,6 +153,17 @@ enum ArtifactSandbox {
         ))
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.mediaTypesRequiringUserActionForPlayback = .all
+        if checking {
+            configuration.preferences.inactiveSchedulingPolicy = .none
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: YouziHTMLProbe.frames, injectionTime: .atDocumentStart,
+                forMainFrameOnly: true, in: .page
+            ))
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: YouziHTMLProbe.monitor, injectionTime: .atDocumentStart,
+                forMainFrameOnly: true, in: .defaultClient
+            ))
+        }
         return configuration
     }
 
@@ -174,7 +186,7 @@ enum ArtifactSandbox {
         for url: URL?, isMainFrame: Bool, initialLoadAlreadyAllowed: Bool
     ) -> WKNavigationActionPolicy {
         guard isMainFrame, !initialLoadAlreadyAllowed,
-              let url, url.scheme == scheme, url.path == documentPath
+              url == documentURL
         else { return .cancel }
         return .allow
     }
@@ -187,8 +199,7 @@ private final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
     init(document: Data) { self.document = document }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        guard let url = task.request.url, url.scheme == ArtifactSandbox.scheme,
-              url.path == ArtifactSandbox.documentPath,
+        guard let url = task.request.url, url == ArtifactSandbox.documentURL,
               let response = HTTPURLResponse(
                 url: url, statusCode: 200, httpVersion: "HTTP/1.1",
                 headerFields: [

@@ -31,24 +31,74 @@ once, only with the full generation suite enabled.
 
 ### HTML pages and games
 
-The previous registry could save template storybooks but had no tool for a
-normal HTML page or game. Model discovery never saved a file; a successful
-discovery receipt must not be presented as file creation.
+`youzi_save_html` accepts a plain .html filename of up to 120 characters and
+complete UTF-8 source of up to 256,000 bytes. It never takes a filesystem
+path. The storybook template and its media restrictions remain separate.
 
-The HTML save tool accepts a plain .html filename and complete UTF-8 source,
-including inline CSS and JavaScript, and uses the existing managed artifact
-store. It does not query/load a media model, open the file, execute code, fetch
-resources, choose filesystem paths or overwrite an existing artifact. Each
-successful call returns the real artifact/file IDs and filename; chat renders
-the document card from that receipt and the matching current-task record.
-Failure never returns a saved receipt. Saved pages open only through the
-existing user-operated document action.
+With **Settings → Tools → Check pages before saving** on (default), a page
+goes through the following steps in Simple and Professional chat.
 
-HTML is limited to 256,000 UTF-8 bytes. Names are limited to 120 characters;
-paths, hidden names, non-HTML extensions, control characters and unknown fields
-are rejected. The storybook template and its media-ID/CSP restrictions remain
-unchanged. Saving source does not establish that the page is correct or offline;
-test the generated document before making those claims.
+1. Stage the draft in memory. Inline CSS and JavaScript work offline. A single
+   plain `<script src="three.min.js"></script>` uses the bundled, digest-checked
+   Three.js r128 and its MIT notice. The input limit excludes these bundled
+   bytes. Only the exact imports in `YouziHTMLDocument.imports` can be replaced.
+2. Run the page in a disposable WebKit view with a nine-second deadline.
+   [Rapid-MLX #5929](https://github.com/raullenchai/Rapid-MLX/pull/5929)
+   provides the isolation rules and controller. The checker adds diagnostics
+   and drives animation callbacks in the hidden view. The live preview uses a
+   separate clean view. No cookies, WebRTC, network fetches or native bridge
+   are needed. No browser from the user's session is opened.
+3. Check for load and script errors, sample the 960×600 viewport and inspect
+   the requested canvas, motion or interaction. Compare a control sample with
+   each requested synthetic input (drag, wheel, space, right arrow or click).
+   Without an explicit list, stop after the first visible response.
+   A pixel change cannot establish that a particular joint moves correctly.
+   The probe covers the opening seconds and does not exercise every control.
+4. When available, the current local model reviews the brief in an independent
+   tool-free request. Text models can inspect short source. A vision-capable
+   local model can receive up to two frames. Skip this request for remote models.
+   Only a fixed verdict is accepted. Timeouts and ambiguous replies leave the
+   check unconfirmed. This follows the bounded-turn approach in
+   [Strata's turn guard](https://github.com/Niko1221/Strata/blob/main/app/host/server/agent/turn-guard.mjs).
+   No separate agent runtime or model is started.
+5. A browser failure blocks saving. Offer up to two repairs, then stop with
+   the reason. If the draft fits in context, the first correction can replace
+   up to 12 unique, non-overlapping snippets of that draft only. Recheck the
+   entire page. A model concern can request one revision. If still unresolved,
+   deliver the runnable draft with a warning. Cancellation or a turn switch
+   prevents the pending draft from being published.
+6. Save through the existing task file store. A successful receipt includes
+   the real artifact and file IDs and a digest of the saved bytes. The chat
+   card shows a local thumbnail and only the observations recorded. Clicking
+   **Preview** checks the managed file and digest again. **Open file** uses
+   the system application outside the preview sandbox. Opening an arbitrary
+   file there can permit network access.
+
+For an exact source copy, ask for "source only" or "只保存源码，不要运行".
+Turning off **Check pages before saving** (`youzi.html.checkBeforeSaving`)
+also restores source-only saving. Neither path rewrites imports or runs a
+review. The resulting card explicitly indicates that the source did not run.
+Disabling the HTML tool still removes it from chat, including repair rounds.
+
+Run the focused regression suite from the repository root on macOS with
+WebKit and a graphical login.
+
+```sh
+RAPID_DESKTOP_NO_PORT_SWEEP=1 swift test --package-path apps/rapid-mac \
+  --filter 'ArtifactSandbox|YouziHTML|YouziLocalModelToolsTests|ToolLoopBudgetIntegrationTests'
+```
+
+For an optional live run, set `YOUZI_LIVE_PORT` and `YOUZI_LIVE_ALIAS` to an
+already running loopback text model that supports tool calls. Run the command
+below on a service you control. The test uses a temporary in-memory file store.
+It checks the saved bytes, motion, thumbnail, tool budget and final summary.
+It cannot establish visual fidelity. Optionally point `YOUZI_LIVE_OUTPUT` at
+an empty directory to keep the HTML, thumbnail and checks for human review.
+
+```sh
+RAPID_DESKTOP_NO_PORT_SWEEP=1 YOUZI_HTML_LIVE=1 swift test \
+  --package-path apps/rapid-mac --filter YouziHTMLLiveTests
+```
 
 Video generation, audio interpretation/STT and a dedicated image-description
 tool are not implemented here. Existing vision attachments remain separate.

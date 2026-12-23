@@ -235,13 +235,22 @@ cp "$MERMAID_DIR/mermaid.min.js" "$CONTENTS/Resources/mermaid.min.js"
 cp "$MERMAID_DIR/mermaid.min.js.sha256" "$CONTENTS/Resources/mermaid.min.js.sha256"
 echo "==> mermaid staged ($(du -h "$MERMAID_DIR/mermaid.min.js" | cut -f1))"
 
+# Offline Three.js pages are checked and saved with the same pinned bytes.
+THREE_DIR="$ROOT/Vendor/three"
+( cd "$THREE_DIR" && shasum -a 256 -c three.min.js.sha256 >/dev/null ) || {
+    echo "ERROR: Vendor/three/three.min.js is missing or does not match its digest" >&2
+    exit 1
+}
+cp "$THREE_DIR/three.min.js" "$THREE_DIR/three.min.js.sha256" "$CONTENTS/Resources/"
+
 echo "==> staging third-party license texts"
 "$ROOT/scripts/stage-licenses.sh" \
     "$ROOT/Package.resolved" \
     "$ROOT/.build/checkouts" \
     "$ROOT/Vendor/SwiftMath/LICENSE" \
     "$CONTENTS/Resources/Licenses" \
-    "$ROOT/Vendor/mermaid/LICENSE"
+    "$ROOT/Vendor/mermaid/LICENSE" \
+    "$ROOT/Vendor/three/LICENSE"
 
 # App accent colour. AppKit paints NSMenu highlights, checkboxes and focus
 # rings with the app's accent colour, and nothing in SwiftUI reaches those:

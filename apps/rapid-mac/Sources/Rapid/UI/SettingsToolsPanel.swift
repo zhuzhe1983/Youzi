@@ -20,6 +20,7 @@ struct SettingsToolsPanel: View {
     /// a disclosure is a reading aid, not a preference, so it
     /// deliberately does not persist.
     @State private var expandedTools: Set<String>
+    @AppStorage(YouziHTMLIntent.enabledKey) private var checkHTML = true
 
     /// - Parameter initiallyExpanded: seam for the dev snapshot harness,
     ///   which has to capture the disclosure OPEN and cannot drive
@@ -121,6 +122,21 @@ struct SettingsToolsPanel: View {
             // SHAPE so a future edit cannot quietly swap the per-item
             // key for display text.
             .accessibilityIdentifier("Settings.Tools.Toggle.\(def.function.name)")
+
+            if name == YouziHTMLTurn.tool, toolBinding(name).wrappedValue {
+                Toggle(isOn: $checkHTML) {
+                    SettingsRowLabel(
+                        title: i18n.text(zh: "保存前检查网页", en: "Check pages before saving"),
+                        description: i18n.text(
+                            zh: "在断网的隔离窗口中试运行，发现问题后让模型修复。关闭后只保存源码。",
+                            en: "Run an isolated offline preview and request fixes. Turn off to save source only."
+                        )
+                    )
+                }
+                .toggleStyle(TrailingSettingsToggleStyle())
+                .padding(.leading, RapidTheme.Layout.iconSlot + RapidTheme.Space.sm)
+                .accessibilityIdentifier("Settings.Tools.CheckHTML")
+            }
 
             disclosure(for: def, isExpanded: isExpanded)
                 // Indent to the text column so the disclosure lines up
@@ -236,7 +252,7 @@ struct SettingsToolsPanel: View {
                 return "打开并阅读指定网页内容。每次访问均需确认。"
             case "weather":
                 return "查询指定地点的实时天气与预报。"
-            case "youzi_save_html": return "将生成的网页或小游戏保存为当前任务的 HTML 文件，不会自动运行代码。"
+            case "youzi_save_html": return "将生成的网页、动画或小游戏保存到当前任务的「我的文件」。"
             case "youzi_models": return "查看模型下载、常驻状态与可用创作能力，不会启动或下载模型。"
             case "youzi_load_model": return "每次启动未运行模型都需你确认，不会退出当前聊天服务。"
             case "youzi_generate_image": return "调用已启动的本地图片模型，成果自动关联当前任务。"
@@ -253,7 +269,7 @@ struct SettingsToolsPanel: View {
             return "Opens a web page you or the model names and reads it. You approve each page."
         case "weather":
             return "Gets the current weather for a place you name."
-        case "youzi_save_html": return "Save a generated page or game as an HTML file for this task without running it."
+        case "youzi_save_html": return "Save a page, animation or game to My Files for this task."
         case "youzi_models": return "Inspect downloaded models and ready states without loading or downloading."
         case "youzi_load_model": return "Ask for your approval before starting a stopped model alongside chat."
         case "youzi_generate_image": return "Generate illustrations locally and save them to the current task."
