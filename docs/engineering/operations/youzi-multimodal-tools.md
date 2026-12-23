@@ -44,10 +44,13 @@ goes through the following steps in Simple and Professional chat.
    bytes. Only the exact imports in `YouziHTMLDocument.imports` can be replaced.
 2. Run the page in a disposable WebKit view with a nine-second deadline.
    [Rapid-MLX #5929](https://github.com/raullenchai/Rapid-MLX/pull/5929)
-   provides the isolation rules and controller. The checker adds diagnostics
-   and drives animation callbacks in the hidden view. The live preview uses a
-   separate clean view. No cookies, WebRTC, network fetches or native bridge
-   are needed. No browser from the user's session is opened.
+   provides the isolation rules and controller. WebKit suspends animation
+   frames and its document timeline in a hidden window. The checker drives
+   frame callbacks and samples running CSS and Web Animations effects on
+   the same clock. It does not advance paused effects or scroll timelines.
+   The interactive preview uses a separate clean view with normal browser
+   timing. No cookies, WebRTC, network fetches or native bridge are needed.
+   No browser from the user's session is opened.
 3. Check for load and script errors, sample the 960×600 viewport and inspect
    the requested canvas, motion or interaction. Compare a control sample with
    each requested synthetic input (drag, wheel, space, right arrow or click).

@@ -98,6 +98,45 @@ struct YouziHTMLBrowserTests {
         #expect(result.laterFrame != nil && result.laterFrame != result.thumbnail)
     }
 
+    @Test func hiddenViewSamplesCSSAndWebAnimations() async throws {
+        let slide = """
+        <style>
+        div {width:100px;height:100px;background:blue;animation:slide 2s infinite alternate linear}
+        @keyframes slide {from{transform:translateX(0)}to{transform:translateX(340px)}}
+        </style>
+        """
+        let moving = try await check(slide + "<div></div>", "CSS 动画")
+        #expect(moving.review.status == .checked && moving.review.motion)
+        let paused = try await check(slide + "<div style='animation-play-state:paused'></div>", "CSS 动画")
+        #expect(paused.review.issue == .motion && !paused.review.motion)
+        let scripted = try await check("""
+        <div style="width:120px;height:90px;background:red"></div>
+        <script>
+        document.querySelector('div').animate([{transform:'translateX(0)'},{transform:'translateX(300px)'}],
+            {duration:1500,iterations:Infinity})
+        </script>
+        """, "HTML animation")
+        #expect(scripted.review.status == .checked && scripted.review.motion)
+    }
+
+    @Test func colorOnlyResponseNeedsAnActualClick() async throws {
+        let style = """
+        <style>
+        button {font-size:32px;background:white;transition:background-color .4s ease-in-out}
+        button.done {background:green}
+        div {width:100px;height:100px;background:blue;animation:slide 2s infinite alternate linear}
+        @keyframes slide {to{transform:translateX(300px)}}
+        </style>
+        """
+        let click = try await check(style + #"<button onclick="this.classList.add('done')">颜色</button>"#,
+                                    "点击按钮切换颜色")
+        #expect(click.review.status == .checked && click.review.responses == [.click])
+        #expect(!click.review.motion)
+        let unrelated = try await check(style + "<div></div><button>颜色</button>", "动画，点击按钮切换颜色")
+        #expect(unrelated.review.motion && unrelated.review.issue == .interaction)
+        #expect(unrelated.review.missingInputs == [.click])
+    }
+
     @Test func easedCameraNeedsTimeAfterInput() async throws {
         let result = try await check("""
         <canvas width="500" height="300"></canvas>

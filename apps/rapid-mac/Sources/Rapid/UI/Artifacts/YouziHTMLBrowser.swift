@@ -147,6 +147,9 @@ final class YouziHTMLBrowser {
         }
         _ = try await view.evaluateJavaScript("window.__youziFrame(true)")
         try await Task.sleep(for: .milliseconds(85))
+        // Sample past the slow start of ordinary CSS transitions. Both
+        // samples use the same virtual interval, with no extra wall time.
+        let inputInterval = 120
         func step(_ milliseconds: Int = 0) async throws -> Frame {
             try Task.checkCancellation()
             _ = try await view.evaluateJavaScript("window.__youziFrame(false,\(milliseconds))")
@@ -160,7 +163,7 @@ final class YouziHTMLBrowser {
                 _ = try await view.evaluateJavaScript("for(let n=0;n<8;n++)window.__youziFrame(false,60);true")
             }
             let before = try await step()
-            let advancing = try await step(32)
+            let advancing = try await step(inputInterval)
             let control = try await step()
             let drift = control.changes(from: advancing)
             let acted = try await view.evaluateJavaScript("window.probeInput('\(input.rawValue)')", contentWorld: .defaultClient)
@@ -174,7 +177,7 @@ final class YouziHTMLBrowser {
             if !responded {
                 // A smoothly interpolated camera does not move at dt=0.
                 // Compare equal time steps with and without the input.
-                let after = try await step(32)
+                let after = try await step(inputInterval)
                 let natural = advancing.changes(from: before)
                 responded = after.changes(from: immediate) > max(4, 3 * max(drift, natural))
             }

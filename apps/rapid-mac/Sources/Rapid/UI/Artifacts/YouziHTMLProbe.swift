@@ -126,6 +126,20 @@ enum YouziHTMLProbe {
       }});
       window.requestAnimationFrame = callback => { queue.set(++next, callback); return next; };
       window.cancelAnimationFrame = id => { queue.delete(id); };
+      // WebKit also suspends the document timeline in a hidden view.
+      // Sample running effects only, on the same clock as the page's rAF
+      // callbacks. Never start paused effects or seek scroll timelines.
+      let previous;
+      function sampleTimeline(time) {
+        const elapsed = time - (previous ?? time);
+        previous = time;
+        if (!document.hidden || elapsed <= 0) return;
+        for (const animation of document.getAnimations()) {
+          if (animation.timeline !== document.timeline || animation.playState !== 'running') continue;
+          const t = animation.currentTime;
+          if (typeof t === 'number') animation.currentTime = t + elapsed * animation.playbackRate;
+        }
+      }
       window.__youziFrame = (pause = false, step = 0) => {
         if (pause) {
           for (const a of document.getAnimations()) a.pause();
@@ -133,6 +147,7 @@ enum YouziHTMLProbe {
         }
         if (frozen !== undefined) frozen += step;
         const time = frozen ?? now();
+        sampleTimeline(time);
         for (const id of [...queue.keys()]) {
           if (!queue.has(id)) continue;
           const callback = queue.get(id); queue.delete(id);
